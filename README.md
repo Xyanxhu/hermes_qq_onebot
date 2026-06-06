@@ -28,11 +28,12 @@ QQ 客户端 ←→ OneBot 实现 (NapCat/go-cqhttp)
 - 用户授权（通过网关层 `QQ_ONEBOT_ALLOWED_USERS` 环境变量统一管理）
 - HTTP API 独立通道 (可与 WS 并用)
 - 消息去重
+- 用户黑名单拦截（支持配置 `blacklist_file`，从文件动态读取并支持热加载，无需重启）
 
 ## 安装
 
 ```bash
-hermes plugins install chrysoljq/hermes-qq-onebot --enable
+hermes plugins install Xyanxhu/hermes_qq_onebot --enable
 ```
 
 安装完成后，插件会提示输入 `QQ_ONEBOT_WS_URL` 环境变量（可选，留空使用 config.yaml 配置）。
@@ -58,6 +59,7 @@ platforms:
       # ws_path: "/onebot/v11/ws"
       access_token: ""
       show_qq_id: false         # 在 user_name 里附带 QQ 号，如 用户名(123456)
+      blacklist_file: "~/.hermes/qq_blacklist.txt"  # 黑名单文件路径，一行一个QQ号，支持 # 注释，动态热加载无需重启
       # 群聊关键词触发（正则，不区分大小写），匹配到即触发回复（不需要 @）
       # 支持字符串或列表，也可用环境变量 QQ_MENTION_PATTERNS=芙芙,帮我
       # mention_patterns:
@@ -71,6 +73,7 @@ platforms:
 QQ_ONEBOT_WS_URL=ws://127.0.0.1:3001/onebot/v11/ws  # 正向模式
 QQ_ONEBOT_ALLOWED_USERS=123456,789012                 # 允许的 QQ 号
 QQ_ONEBOT_ALLOW_ALL_USERS=false                       # 允许所有用户
+QQ_ONEBOT_BLACKLIST_FILE=~/.hermes/qq_blacklist.txt   # 黑名单文件路径，动态热加载
 QQ_HOME_CHANNEL=qq_group_123456789                    # 默认发送目标
 ```
 
@@ -98,7 +101,7 @@ hermes-qq-onebot/
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/chrysoljq/hermes-qq-onebot.git
+git clone https://github.com/Xyanxhu/hermes_qq_onebot.git
 cd hermes-qq-onebot
 
 # 2. 复制到 hermes plugins 目录

@@ -28,11 +28,14 @@ Configuration in config.yaml:
           reverse_port: 6700
           access_token: ""
           show_qq_id: false         # 在 user_name 里附带 QQ 号，如 用户名(123456)
+          user_isolation: false    # 群聊用户隔离，每个用户独立会话
+          approve_deny_whitelist: ""  # /approve /deny 命令白名单 QQ 号（逗号分隔，留空=全员可用）
 
 Environment variables:
     QQ_ACCESS_TOKEN     - OneBot access_token
     QQ_WS_URL           - Full WebSocket URL (overrides ws_host/port/path)
     QQ_REVERSE_MODE     - Set to "true" for reverse WS mode
+    QQ_APPROVE_DENY_WHITELIST  - /approve /deny 命令白名单
 
     QQ_HOME_CHANNEL     - Default chat_id for sending (user_id or group_id)
 """
@@ -45,6 +48,7 @@ import os
 import random
 import re
 import time
+import subprocess
 import tempfile
 import urllib.request
 import urllib.error
@@ -85,7 +89,7 @@ def check_qq_requirements() -> bool:
 
 # 全局常量
 MAX_MESSAGE_LENGTH = 4500
-LIKE_EMOJI_IDS = [66, 76, 122, 124, 144, 147, 175, 180, 201, 282, 297]
+LIKE_EMOJI_IDS = [10024]  # ✨闪光
 
 # ── 简单的 LRU 缓存（用于防内存泄漏） ────────────────────────────────────────
 
@@ -125,7 +129,11 @@ def _text_segment(text: str) -> dict:
 def _image_segment(uri: str) -> dict:
     if uri.startswith(("http://", "https://")):
         return {"type": "image", "data": {"file": uri}}
-    return {"type": "image", "data": {"file": f"file:///{uri}"}}
+    if uri.startswith("file://"):
+        path = uri[7:].lstrip("/")
+        return {"type": "image", "data": {"file": f"file:///{path}"}}
+    path = uri.lstrip("/")
+    return {"type": "image", "data": {"file": f"file:///{path}"}}
 
 def _reply_segment(message_id: str) -> dict:
     return {"type": "reply", "data": {"id": message_id}}
@@ -136,7 +144,11 @@ def _at_segment(qq_id: str) -> dict:
 def _record_segment(uri: str) -> dict:
     if uri.startswith(("http://", "https://")):
         return {"type": "record", "data": {"file": uri}}
-    return {"type": "record", "data": {"file": f"file:///{uri}"}}
+    if uri.startswith("file://"):
+        path = uri[7:].lstrip("/")
+        return {"type": "record", "data": {"file": f"file:///{path}"}}
+    path = uri.lstrip("/")
+    return {"type": "record", "data": {"file": f"file:///{path}"}}
 
 def _file_segment(uri: str) -> dict:
     return {"type": "file", "data": {"file": uri}}
@@ -195,6 +207,12 @@ def _build_onebot_text(raw_message: str, segments: List[dict]) -> str:
             return "[语音]"
         if seg_type == "video":
             return "[视频]"
+        # 合并转发消息
+        if seg_type == "forward":
+            return _parse_forward_message(seg)
+        # 兼容旧版：node 消息段（单条转发消息）
+        if seg_type == "node":
+            return _parse_node_message(seg)
     return "[非文本消息]"
 
 def _extract_at_qq(segments: List[dict], bot_self_id: str) -> Optional[str]:
@@ -312,6 +330,13 @@ class _OneBotWSClient:
 
     async def send_private_forward_msg(self, user_id: str, messages: list) -> dict:
         return await self.call("send_private_forward_msg", {"user_id": int(user_id), "messages": messages})
+
+    async def get_forward_msg(self, message_id: str) -> dict:
+        """Get the content of a merged/forward message (合并转发消息).
+        
+        Returns a dict with the forward message content, or empty dict on error.
+        """
+        return await self.call("get_forward_msg", {"message_id": message_id})
 
     async def set_msg_emoji_like(self, message_id: str, emoji_id: int = 12) -> dict:
         """Send emoji reaction to a message. emoji_id 12 = 👍."""
@@ -458,6 +483,19 @@ class QQAdapter(BasePlatformAdapter):
             p.strip() for p in str(raw_allow).split(",") if p.strip()
         )
 
+        # User blacklist — read from file, hot-reload without restart
+        raw_bl = extra.get("blacklist_file", "") or os.getenv("QQ_ONEBOT_BLACKLIST_FILE", "")
+        self._blacklist_file: str = os.path.expanduser(raw_bl) if raw_bl else ""
+
+        # User isolation — each user gets their own session in group chats (default off)
+        self._user_isolation: bool = extra.get("user_isolation", False)
+
+        # /approve /deny command whitelist — comma-separated QQ IDs (empty = allow all)
+        raw_cmd_allow = extra.get("approve_deny_whitelist", "") or os.getenv("QQ_APPROVE_DENY_WHITELIST", "")
+        self._approve_deny_whitelist: frozenset[str] = frozenset(
+            p.strip() for p in str(raw_cmd_allow).split(",") if p.strip()
+        )
+
     def _compile_mention_patterns(self, extra: dict) -> List[re.Pattern]:
         """Compile regex wake-word patterns for group triggers."""
         patterns = extra.get("mention_patterns")
@@ -496,6 +534,32 @@ class QQAdapter(BasePlatformAdapter):
         if not self._allow_from:
             return True
         return user_id in self._allow_from
+
+    def _load_blacklist(self) -> set[str]:
+        """Load blacklist from file. Returns empty set if file doesn't exist."""
+        if not self._blacklist_file:
+            logger.warning("[qq] Blacklist file path is empty, no users blocked")
+            return set()
+        try:
+            with open(self._blacklist_file, "r") as f:
+                blocked = {line.split("#", 1)[0].strip() for line in f if line.strip() and not line.strip().startswith("#")}
+                if blocked:
+                    logger.info("[qq] Blacklist loaded: %s", blocked)
+                return blocked
+        except FileNotFoundError:
+            logger.warning("[qq] Blacklist file not found: %s", self._blacklist_file)
+            return set()
+        except Exception as e:
+            logger.error("[qq] Error reading blacklist: %s", e)
+            return set()
+
+    def _is_user_blocked(self, user_id: str) -> bool:
+        """Check whether a QQ user is in the blacklist file."""
+        blocked = self._load_blacklist()
+        is_blocked = user_id in blocked
+        if is_blocked:
+            logger.info("[qq] User %s is BLOCKED by blacklist", user_id)
+        return is_blocked
 
     # ── Connection lifecycle ────────────────────────────────────────────
 
@@ -627,6 +691,90 @@ class QQAdapter(BasePlatformAdapter):
             task = asyncio.create_task(self._handle_message_event(data))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
+        elif post_type == "notice":
+            task = asyncio.create_task(self._handle_notice_event(data))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+    async def _handle_notice_event(self, data: dict):
+        """Handle OneBot notice events.
+
+        NapCat sends QQ poke as post_type=notice, notice_type=notify,
+        sub_type=poke.  Treat poking the bot as approving the oldest pending
+        dangerous-command approval for the same QQ session, guarded by the
+        same approve/deny whitelist.
+        """
+        notice_type = str(data.get("notice_type", ""))
+        sub_type = str(data.get("sub_type", ""))
+        if notice_type != "notify" or sub_type != "poke":
+            return
+
+        user_id = str(data.get("user_id", ""))
+        target_id = str(data.get("target_id", ""))
+        group_id = str(data.get("group_id", ""))
+        if not user_id:
+            return
+
+        # Only a poke aimed at the bot counts as approval.
+        if self._bot_self_id and target_id and target_id != self._bot_self_id:
+            logger.debug("[qq] poke ignored: target=%s bot=%s user=%s group=%s", target_id, self._bot_self_id, user_id, group_id)
+            return
+
+        if self._is_user_blocked(user_id):
+            return
+        if not self._is_user_allowed(user_id):
+            return
+        if self._approve_deny_whitelist and user_id not in self._approve_deny_whitelist:
+            logger.info("[qq] User %s poke-approval denied (not in approve_deny_whitelist)", user_id)
+            return
+
+        try:
+            from tools.approval import has_blocking_approval, resolve_gateway_approval
+            from tools import approval as _approval_mod
+        except Exception as e:
+            logger.warning("[qq] poke-approval unavailable: %s", e)
+            return
+
+        candidate_keys: List[str] = []
+        if group_id:
+            if self._user_isolation:
+                candidate_keys.append(f"agent:main:qqonebot:group:qq_group_{group_id}_{user_id}:{group_id}")
+            candidate_keys.append(f"agent:main:qqonebot:group:qq_group_{group_id}:{group_id}")
+            candidate_keys.append(f"agent:main:qqonebot:group:qq_group_{group_id}_{user_id}")
+            candidate_keys.append(f"agent:main:qqonebot:group:qq_group_{group_id}")
+        candidate_keys.append(f"agent:main:qqonebot:dm:qq_{user_id}")
+
+        gateway_queues = getattr(_approval_mod, "_gateway_queues", {})
+        pending_lengths = {key: len(value) for key, value in gateway_queues.items()}
+        candidate_keys = list(dict.fromkeys(candidate_keys))
+
+        for session_key in candidate_keys:
+            queue_len = pending_lengths.get(session_key, 0)
+            if queue_len:
+                count = resolve_gateway_approval(session_key, "once", resolve_all=False)
+                if count:
+                    logger.info("[qq] poke-approved %d dangerous command(s): user=%s group=%s session=%s", count, user_id, group_id, session_key)
+                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                    return
+                logger.warning("[qq] poke-approval queue existed but resolve returned 0: session=%s queue_len=%s", session_key, queue_len)
+
+        # Fallback to the public predicate for compatibility with future approval internals.
+        for session_key in candidate_keys:
+            if has_blocking_approval(session_key):
+                count = resolve_gateway_approval(session_key, "once", resolve_all=False)
+                if count:
+                    logger.info("[qq] poke-approved %d dangerous command(s): user=%s group=%s session=%s", count, user_id, group_id, session_key)
+                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                    return
+
+        logger.info("[qq] poke received but no pending approval matched: user=%s group=%s pending_lengths=%s candidates=%s", user_id, group_id, pending_lengths, candidate_keys)
+        task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=False, count=0))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _handle_message_event(self, data: dict):
         message_type = data.get("message_type", "")
@@ -651,6 +799,10 @@ class QQAdapter(BasePlatformAdapter):
         if user_id == self._bot_self_id:
             return
 
+        # User blacklist filter (hot-reload from file)
+        if self._is_user_blocked(user_id):
+            return
+
         # User allowlist filter (skip all processing for non-allowed users)
         if not self._is_user_allowed(user_id):
             return
@@ -663,6 +815,13 @@ class QQAdapter(BasePlatformAdapter):
             if not has_at and not has_keyword:
                 return
 
+        # /approve /deny command whitelist — restrict to specified users only
+        cmd_text = _build_onebot_text(raw_message, message_segments).strip()
+        if cmd_text.startswith(("/approve", "/deny")):
+            if self._approve_deny_whitelist and user_id not in self._approve_deny_whitelist:
+                logger.info("[qq] User %s denied %s (not in approve_deny_whitelist)", user_id, cmd_text.split()[0])
+                return
+
 
         if nickname:
             self._nickname_cache.set(user_id, nickname)
@@ -672,8 +831,12 @@ class QQAdapter(BasePlatformAdapter):
 
         # Resolve Chat Info
         if message_type == "group":
-            chat_id = f"qq_group_{group_id}"
-            chat_name = self._group_name_cache.get(group_id, f"QQ群{group_id}")
+            if self._user_isolation:
+                chat_id = f"qq_group_{group_id}_{user_id}"
+                chat_name = f"{self._group_name_cache.get(group_id, f'QQ群{group_id}')}·{display_name}"
+            else:
+                chat_id = f"qq_group_{group_id}"
+                chat_name = self._group_name_cache.get(group_id, f"QQ群{group_id}")
             if group_id not in self._group_name_cache:
                 task = asyncio.create_task(self._resolve_group_name(group_id))
                 self._background_tasks.add(task)
@@ -690,6 +853,11 @@ class QQAdapter(BasePlatformAdapter):
 
         # 1. 提取基础文本
         text = _build_onebot_text(raw_message, message_segments)
+
+        # 1.5. 如果是合并转发消息，异步获取实际内容
+        forward_content = await self._try_fetch_forward_content(message_segments)
+        if forward_content:
+            text = forward_content
 
         # 2. 解析主消息的媒体附件
         media_urls, media_types = await self._parse_media_segments(message_segments)
@@ -769,6 +937,34 @@ class QQAdapter(BasePlatformAdapter):
             elif seg_type == "record" and url:
                 local_path = await self._download_media(url, "audio")
                 default_mime = "audio/ogg"
+            elif seg_type == "video":
+                logger.warning("[qq] VIDEO: url=%s file=%s file_id=%s",
+                    data_block.get("url",""), data_block.get("file",""), data_block.get("file_id",""))
+                if url and url.startswith("file://"):
+                    local_path = urllib.parse.urlparse(url).path
+                elif url and url.startswith(("http://", "https://")):
+                    local_path = await self._download_media(url, "video")
+                else:
+                    # 兜底：用 file_id 或 file 字段调 get_file
+                    local_path = None
+                    for candidate in [data_block.get("file_id", ""), data_block.get("file", "")]:
+                        if not candidate:
+                            continue
+                        try:
+                            if self._http_api_url:
+                                file_info = await self._http_call("get_file", {"file_id": candidate})
+                            else:
+                                file_info = await self._ws_client.get_file(candidate)
+                            if file_info.get("status") == "ok":
+                                fp = file_info.get("data", {}).get("file", "")
+                                if fp and os.path.isfile(fp):
+                                    local_path = fp
+                                    break
+                        except Exception as e:
+                            logger.debug("[qq] get_file failed candidate=%s: %s", candidate, e)
+                if local_path and (not os.path.isabs(local_path) or not os.path.isfile(local_path)):
+                    local_path = None
+                default_mime = "video/mp4"
             elif seg_type == "file":
                 logger.warning("[qq] FILE: path=%s url=%s file_id=%s",
                     data_block.get("path",""), data_block.get("url",""), data_block.get("file_id",""))
@@ -805,6 +1001,17 @@ class QQAdapter(BasePlatformAdapter):
                 media_urls.append(local_path)
                 mime = mimetypes.guess_type(local_path)[0] or default_mime
                 media_types.append(mime)
+                # 视频自动抽帧 → LLM可直接"看见"内容
+                if seg_type == "video":
+                    try:
+                        frames = await self._extract_video_frames(local_path)
+                        for f in frames:
+                            media_urls.append(f)
+                            media_types.append("image/jpeg")
+                        if frames:
+                            logger.info("[qq] Video frames extracted: %d for %s", len(frames), local_path)
+                    except Exception as e:
+                        logger.warning("[qq] Frame extraction skipped: %s", e)
                 
         return media_urls, media_types
 
@@ -830,10 +1037,68 @@ class QQAdapter(BasePlatformAdapter):
                     reply_to_text = _build_onebot_text(orig.get("raw_message", ""), orig_segments)
                     # 复用刚才分离出去的 _parse_media_segments，大幅消减代码冗余！
                     media_urls, media_types = await self._parse_media_segments(orig_segments)
+                    
+                    # 如果回复的消息是合并转发，尝试获取实际内容
+                    orig_forward = await self._try_fetch_forward_content(orig_segments)
+                    if orig_forward:
+                        reply_to_text = orig_forward
         except Exception as e:
             logger.debug("[qq] Failed to fetch replied message %s: %s", replied_msg_id, e)
 
         return replied_msg_id, reply_to_text, media_urls, media_types
+
+    async def _try_fetch_forward_content(self, message_segments: List[dict]) -> Optional[str]:
+        """尝试获取合并转发消息的实际内容。
+        
+        如果消息包含合并转发消息(forward)，调用 get_forward_msg API 获取内容。
+        返回解析后的文本，如果不是转发消息则返回 None。
+        """
+        forward_seg = next((s for s in message_segments if s.get("type") == "forward"), None)
+        if not forward_seg:
+            return None
+        
+        forward_id = forward_seg.get("data", {}).get("id", "")
+        if not forward_id:
+            return "[合并转发消息(无ID)]"
+        
+        try:
+            logger.debug("[qq] _try_fetch_forward_content forward_id=%s ws_client=%s", forward_id, self._ws_client is not None)
+            if not self._ws_client:
+                return f"[合并转发消息: {forward_id}]"
+            
+            result = await self._ws_client.get_forward_msg(forward_id)
+            logger.debug("[qq] get_forward_msg result for %s: status=%s", forward_id, result.get("status"))
+            if result.get("status") != "ok":
+                return f"[合并转发消息: {forward_id}(获取失败)]"
+            
+            data = result.get("data", {})
+            messages = data.get("messages", [])
+            
+            if not messages:
+                return "[合并转发消息(空内容)]"
+            
+            # 解析转发消息内容
+            parsed_messages = []
+            for msg in messages:
+                sender_name = msg.get("sender", {}).get("nickname", "未知用户")
+                
+                # 获取消息内容
+                msg_segments = msg.get("message", [])
+                if isinstance(msg_segments, list):
+                    msg_text = _build_onebot_text(msg.get("raw_message", ""), msg_segments)
+                else:
+                    msg_text = str(msg_segments)
+                
+                if msg_text.strip():
+                    parsed_messages.append(f"[{sender_name}]: {msg_text}")
+            
+            if parsed_messages:
+                return "[合并转发消息]\n" + "\n".join(parsed_messages)
+            return "[合并转发消息(无文本内容)]"
+            
+        except Exception as e:
+            logger.debug("[qq] Failed to fetch forward message %s: %s", forward_id, e)
+            return f"[合并转发消息: {forward_id}(获取异常)]"
 
     def _inject_file_content(self, text: str, media_urls: List[str], media_types: List[str]) -> str:
         """读取文本类附件内容并拼接到正文中"""
@@ -863,7 +1128,9 @@ class QQAdapter(BasePlatformAdapter):
     async def _emoji_like_bg(self, message_id: str, emoji_id: int):
         """Send emoji reaction in background without blocking WS event loop."""
         try:
+            logger.info("[qq] emoji_like: calling set_msg_emoji_like(msg=%s, emoji_id=%s)", message_id, emoji_id)
             result = await self._ws_client.set_msg_emoji_like(message_id, emoji_id=emoji_id)
+            logger.info("[qq] emoji_like result for msg %s: %s", message_id, result)
             if result.get("status") != "ok":
                 logger.warning("[qq] emoji_like failed for msg %s: %s", message_id, result)
         except Exception as e:
@@ -878,6 +1145,23 @@ class QQAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.warning("[qq] friend_poke exception for user %s: %s", user_id, e)
 
+    async def _send_poke_feedback_bg(self, user_id: str, group_id: str, success: bool, count: int = 0):
+        """Send a short textual feedback after poke approval handling."""
+        try:
+            if success:
+                text = f"已通过戳一戳批准 {count} 个危险命令"
+            else:
+                text = "收到了戳一戳，但当前没有可批准的危险命令"
+            segments = [{"type": "text", "data": {"text": text}}]
+            if group_id:
+                result = await self._ws_client.send_group_msg(group_id, segments)
+            else:
+                result = await self._ws_client.send_private_msg(user_id, segments)
+            if result.get("status") != "ok":
+                logger.warning("[qq] poke feedback send failed: user=%s group=%s result=%s", user_id, group_id, result)
+        except Exception as e:
+            logger.warning("[qq] poke feedback send exception: user=%s group=%s err=%s", user_id, group_id, e)
+
     async def _download_media(self, url: str, media_type: str = "image") -> Optional[str]:
         """Download media from URL safely, without blocking event loop."""
         
@@ -890,13 +1174,16 @@ class QQAdapter(BasePlatformAdapter):
         elif url_path.endswith(".ogg"): ext = ".ogg"
         elif url_path.endswith(".mp3"): ext = ".mp3"
         elif url_path.endswith(".wav"): ext = ".wav"
+        elif url_path.endswith(".mp4"): ext = ".mp4"
+        elif url_path.endswith(".mov"): ext = ".mov"
         elif media_type == "audio": ext = ".ogg"
         elif media_type == "file": ext = ".bin"
+        elif media_type == "video": ext = ".mp4"
 
-        MAX_BYTES = 10 * 1024 * 1024 if media_type == "image" else 50 * 1024 * 1024
-        
+        MAX_BYTES = 10 * 1024 * 1024 if media_type == "image" else (100 * 1024 * 1024 if media_type == "video" else 50 * 1024 * 1024)
+
         # 根据媒体类型动态分配超时时间
-        timeout_seconds = 15 if media_type == "image" else 60
+        timeout_seconds = 15 if media_type == "image" else (120 if media_type == "video" else 60)
 
         def _sync_download_and_save() -> Optional[str]:
             """Synchronous block for network and file I/O."""
@@ -927,6 +1214,66 @@ class QQAdapter(BasePlatformAdapter):
             logger.warning("[qq] Failed to download media from %s: %s", url, e)
             return None
 
+    # ── Video frame extraction ──────────────────────────────────────────
+
+    @staticmethod
+    async def _extract_video_frames(video_path: str, max_frames: int = 3) -> List[str]:
+        """Extract keyframes from video so LLM vision can "see" it."""
+
+        def _sync_extract() -> List[str]:
+            frames = []
+            try:
+                # Get duration via ffprobe
+                dur = None
+                try:
+                    result = subprocess.run(
+                        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                         "-of", "csv=p=0", video_path],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    dur = float(result.stdout.strip()) if result.stdout.strip() else None
+                except Exception:
+                    pass
+
+                if not dur or dur <= 0:
+                    # Fallback: just grab first frame
+                    fd, path = tempfile.mkstemp(suffix=".jpg")
+                    os.close(fd)
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", video_path, "-vframes", "1", "-q:v", "3", path],
+                        capture_output=True, timeout=30,
+                    )
+                    if os.path.isfile(path) and os.path.getsize(path) > 0:
+                        frames.append(path)
+                    return frames
+
+                # Calculate seek positions
+                if dur < 5:
+                    positions = [dur * 0.5]
+                else:
+                    positions = [dur * 0.1, dur * 0.5, dur * 0.9]
+
+                for pos in positions[:max_frames]:
+                    fd, path = tempfile.mkstemp(suffix=".jpg")
+                    os.close(fd)
+                    result = subprocess.run(
+                        ["ffmpeg", "-y", "-ss", str(pos), "-i", video_path,
+                         "-vframes", "1", "-q:v", "3", "-update", "1", path],
+                        capture_output=True, timeout=30,
+                    )
+                    if os.path.isfile(path) and os.path.getsize(path) > 0:
+                        frames.append(path)
+
+            except Exception as e:
+                logger.warning("[qq] Frame extraction failed: %s", e)
+
+            return frames
+
+        try:
+            return await asyncio.to_thread(_sync_extract)
+        except Exception:
+            return []
+
     # ── Delivery Helper ─────────────────────────────────────────────────
     
     def _get_delivery_target(self, chat_id: str) -> tuple[str, str]:
@@ -937,7 +1284,11 @@ class QQAdapter(BasePlatformAdapter):
 
         if not target_id:
             if chat_id.startswith("qq_group_"):
-                target_id = chat_id.removeprefix("qq_group_")
+                raw_id = chat_id.removeprefix("qq_group_")
+                if self._user_isolation and "_" in raw_id:
+                    target_id = raw_id.rsplit("_", 1)[0]  # strip user_id suffix
+                else:
+                    target_id = raw_id
                 msg_type = "group"
             elif chat_id.startswith("qq_"):
                 target_id = chat_id.removeprefix("qq_")
@@ -1196,7 +1547,13 @@ class QQAdapter(BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id: str) -> dict:
         if chat_id.startswith("qq_group_"):
-            group_id = chat_id.removeprefix("qq_group_")
+            raw_id = chat_id.removeprefix("qq_group_")
+            # Handle user isolation format: qq_group_{group_id}_{user_id}
+            if self._user_isolation and "_" in raw_id:
+                parts = raw_id.rsplit("_", 1)
+                group_id, user_id = parts[0], parts[1]
+            else:
+                group_id = raw_id
             name = self._group_name_cache.get(group_id, f"QQ群{group_id}")
             return {"name": name, "type": "group", "chat_id": chat_id}
         elif chat_id.startswith("qq_"):
@@ -1258,3 +1615,69 @@ class QQAdapter(BasePlatformAdapter):
                 logger.debug("[qq] Resolved group %s → %s", group_id, name)
         except Exception as e:
             logger.debug("[qq] Failed to resolve group %s: %s", group_id, e)
+
+
+def _parse_forward_message(seg: dict) -> str:
+    """Parse merged/forward message (合并转发消息).
+    
+    OneBot v11 forward message format:
+    {
+        "type": "forward",
+        "data": {
+            "id": "forward message id"
+        }
+    }
+    """
+    data = seg.get("data", {})
+    forward_id = data.get("id", "")
+    
+    if forward_id:
+        return f"[合并转发消息: {forward_id}]"
+    return "[合并转发消息]"
+
+
+def _parse_node_message(seg: dict) -> str:
+    """Parse single node message (单条转发消息).
+    
+    OneBot v11 node message format:
+    {
+        "type": "node",
+        "data": {
+            "id": "message id"  # or
+            "name": "sender name",
+            "uin": "123456",
+            "content": [...]  # message segments
+        }
+    }
+    """
+    data = seg.get("data", {})
+    
+    # Check if it's a nested content node
+    if "content" in data:
+        content = data.get("content", [])
+        sender_name = data.get("name", "")
+        
+        # Extract text from nested content
+        texts = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    texts.append(item.get("data", {}).get("text", ""))
+                elif item.get("type") == "image":
+                    texts.append("[图片]")
+                elif item.get("type") == "at":
+                    qq = item.get("data", {}).get("qq", "")
+                    texts.append(f"[@{qq}]")
+        
+        text_content = " ".join(texts) if texts else "[空内容]"
+        
+        if sender_name:
+            return f"[转发消息 - {sender_name}]: {text_content}"
+        return f"[转发消息]: {text_content}"
+    
+    # Simple ID-based node
+    node_id = data.get("id", "")
+    if node_id:
+        return f"[转发消息: {node_id}]"
+    
+    return "[转发消息]"
