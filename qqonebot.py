@@ -54,7 +54,8 @@ import urllib.request
 import urllib.error
 import urllib.parse
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Set
+from importlib.util import find_spec
+from typing import Any, Optional
 
 import websockets
 from websockets.asyncio.client import ClientConnection
@@ -73,7 +74,7 @@ logger = logging.getLogger(__name__)
 
 # Module-level WS clients for external access (e.g. send_message tool).
 # Multi-connection: key = bot_self_id (or connection name as fallback).
-_global_ws_clients: Dict[str, "_OneBotWSClient"] = {}
+_global_ws_clients: dict[str, "_OneBotWSClient"] = {}
 
 def get_ws_client(bot_id: Optional[str] = None) -> Optional["_OneBotWSClient"]:
     """Get a OneBot WS client instance.
@@ -92,11 +93,7 @@ def get_ws_client(bot_id: Optional[str] = None) -> Optional["_OneBotWSClient"]:
 
 def check_qq_requirements() -> bool:
     """Check if OneBot QQ runtime dependencies are available."""
-    try:
-        import websockets
-        return True
-    except ImportError:
-        return False
+    return find_spec("websockets") is not None
 
 # 全局常量
 MAX_MESSAGE_LENGTH = 4500
@@ -167,10 +164,10 @@ def _file_segment(uri: str) -> dict:
 def _build_onebot_message(
     text: str,
     reply_to: Optional[str] = None,
-    media_files: Optional[List[dict]] = None,
-) -> List[dict]:
+    media_files: Optional[list[dict]] = None,
+) -> list[dict]:
     """Build a OneBot v11 message array (outgoing)."""
-    segments: List[dict] = []
+    segments: list[dict] = []
     if reply_to:
         segments.append(_reply_segment(reply_to))
     if text.strip():
@@ -191,14 +188,14 @@ def _build_onebot_message(
 
 # ── Incoming message parsing ────────────────────────────────────────────────
 
-def _extract_text_from_segments(segments: List[dict]) -> str:
+def _extract_text_from_segments(segments: list[dict]) -> str:
     parts = []
     for seg in segments:
         if seg.get("type") == "text":
             parts.append(seg.get("data", {}).get("text", ""))
     return "".join(parts)
 
-def _build_onebot_text(raw_message: str, segments: List[dict]) -> str:
+def _build_onebot_text(raw_message: str, segments: list[dict]) -> str:
     text = _extract_text_from_segments(segments)
     if text.strip():
         return text.strip()
@@ -226,7 +223,7 @@ def _build_onebot_text(raw_message: str, segments: List[dict]) -> str:
             return _parse_node_message(seg)
     return "[非文本消息]"
 
-def _extract_at_qq(segments: List[dict], bot_self_id: str) -> Optional[str]:
+def _extract_at_qq(segments: list[dict], bot_self_id: str) -> Optional[str]:
     for seg in segments:
         if seg.get("type") == "at":
             qq = seg.get("data", {}).get("qq", "")
@@ -242,7 +239,7 @@ class _OneBotWSClient:
     
     def __init__(self, http_api_url: str = "", access_token: str = ""):
         self._ws: Optional[ClientConnection] = None
-        self._pending: Dict[str, asyncio.Future] = {}
+        self._pending: dict[str, asyncio.Future] = {}
         self._echo_counter: int = 0
         self._reverse_mode: bool = False
         self._http_api_url: str = http_api_url
@@ -477,11 +474,12 @@ class QQAdapter(BasePlatformAdapter):
         # Parse connections: new multi-connection format or fallback to flat config
         raw_connections = extra.get("connections")
         if raw_connections and isinstance(raw_connections, list):
-            self._connections: List[dict] = []
+            self._connections: list[dict] = []
             for conn in raw_connections:
                 if not isinstance(conn, dict):
                     continue
-                self._connections.append(conn)
+                name = conn.get("name") or f"conn-{len(self._connections)}"
+                self._connections.append({**conn, "name": name})
         else:
             # Backward compat: build single connection from flat config
             conn = {
@@ -504,23 +502,23 @@ class QQAdapter(BasePlatformAdapter):
 
         # Create per-connection _OneBotWSClient instances
         # key = connection name, value = _OneBotWSClient
-        self._ws_clients: Dict[str, "_OneBotWSClient"] = {}
+        self._ws_clients: dict[str, _OneBotWSClient] = {}
         # key = bot_self_id (populated when events arrive), value = _OneBotWSClient
-        self._bot_clients: Dict[str, "_OneBotWSClient"] = {}
+        self._bot_clients: dict[str, _OneBotWSClient] = {}
         # WS servers for reverse mode (list of _OneBotWSServer)
-        self._ws_servers: List["_OneBotWSServer"] = []
+        self._ws_servers: list[_OneBotWSServer] = []
         # WS tasks for forward mode (list of asyncio.Task)
-        self._ws_tasks: List[asyncio.Task] = []
+        self._ws_tasks: list[asyncio.Task] = []
 
         for conn_cfg in self._connections:
-            conn_name = conn_cfg.get("name", f"conn-{len(self._ws_clients)}")
+            conn_name = conn_cfg["name"]
             http_url = conn_cfg.get("http_api_url", "")
             token = conn_cfg.get("access_token", "")
             client = _OneBotWSClient(http_api_url=http_url, access_token=token)
             client._reverse_mode = conn_cfg.get("reverse_mode", False)
             self._ws_clients[conn_name] = client
             # Pre-register bot_self_id if configured
-            bot_sid = conn_cfg.get("bot_self_id", "")
+            bot_sid = str(conn_cfg.get("bot_self_id") or "")
             if bot_sid:
                 self._bot_clients[bot_sid] = client
 
@@ -533,13 +531,13 @@ class QQAdapter(BasePlatformAdapter):
         self._http_api_url: str = first_conn.get("http_api_url", "") or os.getenv("QQ_HTTP_API_URL", "")
         self._access_token: str = first_conn.get("access_token", "") or os.getenv("QQ_ACCESS_TOKEN", "")
         # bot_self_id is per-event in multi-connection mode; this is a legacy fallback
-        self._bot_self_id: str = first_conn.get("bot_self_id", "") or os.getenv("QQ_BOT_SELF_ID", "")
+        self._bot_self_id = str(first_conn.get("bot_self_id") or os.getenv("QQ_BOT_SELF_ID", ""))
 
         # Internal state
         self._ws: Optional[ClientConnection] = None
         self._dedup = MessageDeduplicator(max_size=2000)
         self._delivery_info = _SimpleLRU(max_size=2000)
-        self._background_tasks: Set[asyncio.Task] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         self._reconnect_delay: float = 1.0
         self._max_reconnect_delay: float = 60.0
 
@@ -551,7 +549,7 @@ class QQAdapter(BasePlatformAdapter):
         self._show_qq_id: bool = extra.get("show_qq_id", False)
 
         # Keyword trigger patterns for group chats (like Telegram mention_patterns)
-        self._mention_patterns: List[re.Pattern] = self._compile_mention_patterns(extra)
+        self._mention_patterns: list[re.Pattern] = self._compile_mention_patterns(extra)
 
         # User allowlist — if set, only these QQ IDs trigger reactions & processing
         raw_allow = extra.get("allowed_qq_ids", "") or os.getenv("QQ_ONEBOT_ALLOWED_USERS", "")
@@ -572,7 +570,7 @@ class QQAdapter(BasePlatformAdapter):
             p.strip() for p in str(raw_cmd_allow).split(",") if p.strip()
         )
 
-    def _compile_mention_patterns(self, extra: dict) -> List[re.Pattern]:
+    def _compile_mention_patterns(self, extra: dict) -> list[re.Pattern]:
         """Compile regex wake-word patterns for group triggers."""
         patterns = extra.get("mention_patterns")
         if patterns is None:
@@ -614,13 +612,10 @@ class QQAdapter(BasePlatformAdapter):
     def _load_blacklist(self) -> set[str]:
         """Load blacklist from file. Returns empty set if file doesn't exist."""
         if not self._blacklist_file:
-            logger.warning("[qq] Blacklist file path is empty, no users blocked")
             return set()
         try:
-            with open(self._blacklist_file, "r") as f:
+            with open(self._blacklist_file, encoding="utf-8") as f:
                 blocked = {line.split("#", 1)[0].strip() for line in f if line.strip() and not line.strip().startswith("#")}
-                if blocked:
-                    logger.info("[qq] Blacklist loaded: %s", blocked)
                 return blocked
         except FileNotFoundError:
             logger.warning("[qq] Blacklist file not found: %s", self._blacklist_file)
@@ -643,10 +638,8 @@ class QQAdapter(BasePlatformAdapter):
         if hasattr(self, "_wire_plugin_handlers"):
             self._wire_plugin_handlers(self._ws_clients)
         for conn_cfg in self._connections:
-            conn_name = conn_cfg.get("name", "default")
-            client = self._ws_clients.get(conn_name)
-            if not client:
-                continue
+            conn_name = conn_cfg["name"]
+            client = self._ws_clients[conn_name]
             access_token = conn_cfg.get("access_token", "")
             reverse_mode = conn_cfg.get("reverse_mode", False)
 
@@ -737,7 +730,7 @@ class QQAdapter(BasePlatformAdapter):
                     # Register under connection name (bot_self_id is added when events arrive)
                     _global_ws_clients[conn_name] = client
                     # If bot_self_id is pre-configured, register under it too
-                    bot_sid = conn_cfg.get("bot_self_id", "")
+                    bot_sid = str(conn_cfg.get("bot_self_id") or "")
                     if bot_sid:
                         _global_ws_clients[bot_sid] = client
                         self._bot_clients[bot_sid] = client
@@ -850,7 +843,7 @@ class QQAdapter(BasePlatformAdapter):
             logger.warning("[qq] poke-approval unavailable: %s", e)
             return
 
-        candidate_keys: List[str] = []
+        candidate_keys: list[str] = []
         if group_id:
             if self._user_isolation:
                 candidate_keys.append(f"agent:main:qqonebot:group:qq_group_{group_id}_{user_id}:{group_id}")
@@ -1107,7 +1100,7 @@ class QQAdapter(BasePlatformAdapter):
 
         await self.handle_message(event)
 
-    async def _parse_media_segments(self, message_segments: List[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[List[str], List[str]]:
+    async def _parse_media_segments(self, message_segments: list[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[list[str], list[str]]:
         """提取消息段中的所有媒体附件，并下载到本地"""
         media_urls = []
         media_types = []
@@ -1127,8 +1120,6 @@ class QQAdapter(BasePlatformAdapter):
                 local_path = await self._download_media(url, "audio")
                 default_mime = "audio/ogg"
             elif seg_type == "video":
-                logger.warning("[qq] VIDEO: url=%s file=%s file_id=%s",
-                    data_block.get("url",""), data_block.get("file",""), data_block.get("file_id",""))
                 if url and url.startswith("file://"):
                     local_path = urllib.parse.urlparse(url).path
                 elif url and url.startswith(("http://", "https://")):
@@ -1158,8 +1149,6 @@ class QQAdapter(BasePlatformAdapter):
                     local_path = None
                 default_mime = "video/mp4"
             elif seg_type == "file":
-                logger.warning("[qq] FILE: path=%s url=%s file_id=%s group_id=%s",
-                    data_block.get("path",""), data_block.get("url",""), data_block.get("file_id",""), group_id)
                 local_path = data_block.get("path", "")
                 if local_path and os.path.isfile(local_path):
                     pass  # 直接用
@@ -1187,7 +1176,7 @@ class QQAdapter(BasePlatformAdapter):
                             else:
                                 logger.debug("[qq] No WS client available for file URL fetch")
                         except Exception as e:
-                            logger.warning("[qq] get_*_file_url failed file_id=%s: %s", fid, e)
+                            logger.warning("[qq] File URL lookup failed: %s", type(e).__name__)
                     if dl_url:
                         local_path = await self._download_media(dl_url, "file", filename=data_block.get("file", ""))
                     if not local_path:
@@ -1231,7 +1220,7 @@ class QQAdapter(BasePlatformAdapter):
                 
         return media_urls, media_types
 
-    async def _parse_reply_message(self, message_segments: List[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[Optional[str], Optional[str], List[str], List[str]]:
+    async def _parse_reply_message(self, message_segments: list[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[Optional[str], Optional[str], list[str], list[str]]:
         """解析回复的消息体，返回 (回复ID, 回复文本, 回复包含的媒体路径, 回复包含的媒体类型)"""
         reply_seg = next((s for s in message_segments if s.get("type") == "reply"), None)
         replied_msg_id = str(reply_seg.get("data", {}).get("id", "")) if reply_seg else ""
@@ -1266,7 +1255,7 @@ class QQAdapter(BasePlatformAdapter):
 
         return replied_msg_id, reply_to_text, media_urls, media_types
 
-    async def _try_fetch_forward_content(self, message_segments: List[dict], client: Optional["_OneBotWSClient"] = None) -> Optional[str]:
+    async def _try_fetch_forward_content(self, message_segments: list[dict], client: Optional["_OneBotWSClient"] = None) -> Optional[str]:
         """尝试获取合并转发消息的实际内容。
         
         如果消息包含合并转发消息(forward)，调用 get_forward_msg API 获取内容。
@@ -1320,7 +1309,7 @@ class QQAdapter(BasePlatformAdapter):
             logger.debug("[qq] Failed to fetch forward message %s: %s", forward_id, e)
             return f"[合并转发消息: {forward_id}(获取异常)]"
 
-    def _inject_file_content(self, text: str, media_urls: List[str], media_types: List[str]) -> str:
+    def _inject_file_content(self, text: str, media_urls: list[str], media_types: list[str]) -> str:
         """读取文本类附件内容并拼接到正文中"""
         _TEXT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml",
                       ".log", ".py", ".js", ".ts", ".html", ".css", ".ini", ".cfg"}
@@ -1335,7 +1324,7 @@ class QQAdapter(BasePlatformAdapter):
                     if fsize > _MAX_TEXT_INJECT:
                         logger.debug("[qq] Skipping text injection for %s (%d bytes > %d)", murl, fsize, _MAX_TEXT_INJECT)
                         continue
-                    with open(murl, "r", errors="replace") as _f:
+                    with open(murl, encoding="utf-8", errors="replace") as _f:
                         file_content = _f.read()
                     display_name = os.path.basename(murl)
                     injection = f"[Content of {display_name}]:\n{file_content}"
@@ -1445,23 +1434,23 @@ class QQAdapter(BasePlatformAdapter):
                         f.write(data)
                     return path
             except Exception as e:
-                logger.warning("[qq] I/O Error during download/save: %s", e)
+                logger.warning("[qq] I/O Error during download/save: %s", type(e).__name__)
                 return None
 
         # Python 3.9+ 引入的 asyncio.to_thread 更简洁地代替了 run_in_executor
         try:
             return await asyncio.to_thread(_sync_download_and_save)
         except Exception as e:
-            logger.warning("[qq] Failed to download media from %s: %s", url, e)
+            logger.warning("[qq] Failed to download %s: %s", media_type, type(e).__name__)
             return None
 
     # ── Video frame extraction ──────────────────────────────────────────
 
     @staticmethod
-    async def _extract_video_frames(video_path: str, max_frames: int = 3) -> List[str]:
+    async def _extract_video_frames(video_path: str, max_frames: int = 3) -> list[str]:
         """Extract keyframes from video so LLM vision can "see" it."""
 
-        def _sync_extract() -> List[str]:
+        def _sync_extract() -> list[str]:
             frames = []
             try:
                 # Get duration via ffprobe
@@ -1470,7 +1459,7 @@ class QQAdapter(BasePlatformAdapter):
                     result = subprocess.run(
                         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
                          "-of", "csv=p=0", video_path],
-                        capture_output=True, text=True, timeout=10,
+                        capture_output=True, text=True, timeout=10, check=False,
                     )
                     dur = float(result.stdout.strip()) if result.stdout.strip() else None
                 except Exception:
@@ -1482,7 +1471,7 @@ class QQAdapter(BasePlatformAdapter):
                     os.close(fd)
                     subprocess.run(
                         ["ffmpeg", "-y", "-i", video_path, "-vframes", "1", "-q:v", "3", path],
-                        capture_output=True, timeout=30,
+                        capture_output=True, timeout=30, check=False,
                     )
                     if os.path.isfile(path) and os.path.getsize(path) > 0:
                         frames.append(path)
@@ -1500,7 +1489,7 @@ class QQAdapter(BasePlatformAdapter):
                     result = subprocess.run(
                         ["ffmpeg", "-y", "-ss", str(pos), "-i", video_path,
                          "-vframes", "1", "-q:v", "3", "-update", "1", path],
-                        capture_output=True, timeout=30,
+                        capture_output=True, timeout=30, check=False,
                     )
                     if os.path.isfile(path) and os.path.getsize(path) > 0:
                         frames.append(path)
@@ -1554,7 +1543,7 @@ class QQAdapter(BasePlatformAdapter):
                     msg_type = "private"
 
         # Resolve the correct WS client by bot_self_id
-        ws_client: Optional["_OneBotWSClient"] = None
+        ws_client: Optional[_OneBotWSClient] = None
         if bot_sid and bot_sid in self._bot_clients:
             ws_client = self._bot_clients[bot_sid]
         if not ws_client and self._bot_clients:
@@ -1567,12 +1556,12 @@ class QQAdapter(BasePlatformAdapter):
     # ── Forward message helpers ─────────────────────────────────────────
 
     @staticmethod
-    def _split_text(text: str, max_len: int = 1500) -> List[str]:
+    def _split_text(text: str, max_len: int = 1500) -> list[str]:
         """Split long text into chunks at paragraph/sentence boundaries."""
         if len(text) <= max_len:
             return [text]
         
-        chunks: List[str] = []
+        chunks: list[str] = []
         remaining = text
         
         while len(remaining) > max_len:
@@ -1607,36 +1596,19 @@ class QQAdapter(BasePlatformAdapter):
 
     async def _send_forward(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> Optional[SendResult]:
         """Send long content as a merged forward message. Returns None if forward API fails."""
-        delivery = self._delivery_info.get(chat_id, {})
-        message_type = delivery.get("message_type", "")
-        target_id = delivery.get("target_id", "")
-        
-        ws_client = None
-        if not target_id:
-            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
-        else:
-            # Get client from delivery info or fallback
-            bot_sid = delivery.get("bot_self_id", "")
-            if bot_sid and bot_sid in self._bot_clients:
-                ws_client = self._bot_clients[bot_sid]
-            elif self._bot_clients:
-                ws_client = next(iter(self._bot_clients.values()))
-            else:
-                ws_client = self._ws_client
-
+        message_type, target_id, ws_client = self._get_delivery_target(chat_id)
         if not ws_client:
             return None
-            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
-        else:
-            # Resolve ws_client from bot_self_id
-            ws_client = self._bot_clients.get(bot_sid, None) or self._ws_client
-        
+
         # Forward message: single node with full content (already collapsed, no need to split)
         nodes = []
         if reply_to:
             nodes.append({"type": "node", "data": {"id": int(reply_to)}})
         
-        bot_id = self._bot_self_id or "0"
+        bot_id = next(
+            (sid for sid, connection in self._bot_clients.items() if connection is ws_client),
+            self._bot_self_id or "0",
+        )
         nodes.append({
             "type": "node",
             "data": {
@@ -1823,8 +1795,7 @@ class QQAdapter(BasePlatformAdapter):
             raw_id = chat_id.removeprefix("qq_group_")
             # Handle user isolation format: qq_group_{group_id}_{user_id}
             if self._user_isolation and "_" in raw_id:
-                parts = raw_id.rsplit("_", 1)
-                group_id, user_id = parts[0], parts[1]
+                group_id = raw_id.rsplit("_", 1)[0]
             else:
                 group_id = raw_id
             name = self._group_name_cache.get(group_id, f"QQ群{group_id}")

@@ -6,18 +6,14 @@ The actual adapter implementation lives in qqonebot.py (same directory).
 """
 
 import logging
-from typing import Any, List, Optional
+from importlib.util import find_spec
 
 logger = logging.getLogger(__name__)
 
 
 def check_requirements() -> bool:
     """Check if QQ OneBot dependencies are available."""
-    try:
-        import websockets
-        return True
-    except ImportError:
-        return False
+    return find_spec("websockets") is not None
 
 
 def validate_config(config) -> bool:
@@ -90,81 +86,28 @@ async def qqonebot_standalone_sender(pconfig, chat_id, message, thread_id=None, 
         return {"error": f"Failed to send OneBot message: {e}"}
 
 
+def _qq_explicit(target_ref):
+    """Recognize qq_<user> and qq_group_<group>[_<user>][:<thread>]."""
+    if not target_ref or not target_ref.startswith("qq_"):
+        return None
+    chat_id, _, thread_id = target_ref.partition(":")
+    return chat_id, thread_id or None
+
+
 def register(ctx):
     """Plugin entry point — called by the Hermes plugin system."""
-    # Monkeypatch send_message_tool to recognize qqonebot explicit IDs.
-    # Hermes v0.22 replaced _parse_target_ref(platform, ref) -> (chat_id, thread_id, ok)
-    # with _resolve_tool_target(target) -> (platform, chat_id, thread_id, error);
-    # patch whichever this Hermes has.
-    def _qq_explicit(target_ref):
-        if target_ref and target_ref.startswith(("qq_group_", "qq_")):
-            if ":" in target_ref:
-                c_id, t_id = target_ref.split(":", 1)
-                return c_id, t_id
-            return target_ref, None
-        return None
-
-    try:
-        import tools.send_message_tool as smt
-
-        if hasattr(smt, "_resolve_tool_target"):
-            orig_resolve = smt._resolve_tool_target
-
-            def patched_resolve_tool_target(target, *args, **kwargs):
-                platform_name, _, target_ref = str(target).partition(":")
-                if platform_name.strip().lower() == "qqonebot":
-                    hit = _qq_explicit(target_ref.strip())
-                    if hit:
-                        return "qqonebot", hit[0], hit[1], None
-                return orig_resolve(target, *args, **kwargs)
-
-            smt._resolve_tool_target = patched_resolve_tool_target
-            logger.info("Successfully monkeypatched send_message_tool._resolve_tool_target for qqonebot")
-        else:
-            orig_parse = smt._parse_target_ref
-
-            def patched_parse_target_ref(platform_name: str, target_ref: str):
-                if platform_name == "qqonebot":
-                    hit = _qq_explicit(target_ref)
-                    if hit:
-                        return hit[0], hit[1], True
-                return orig_parse(platform_name, target_ref)
-
-            smt._parse_target_ref = patched_parse_target_ref
-            logger.info("Successfully monkeypatched send_message_tool._parse_target_ref for qqonebot")
-    except Exception as e:
-        logger.warning(f"Failed to monkeypatch send_message_tool target parsing for qqonebot: {e}")
-
-    # Monkeypatch send_to_platform in send_message_tool to bypass official media delivery blocks
-    try:
-        import tools.send_message_tool as smt
-        orig_send_to_platform = smt._send_to_platform
-
-        async def patched_send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
-                                           media_files=None, force_document=False, *args, **kwargs):
-            platform_name = platform.value if hasattr(platform, "value") else str(platform)
-            if platform_name == "qqonebot" and media_files:
-                from gateway.platform_registry import platform_registry
-                entry = platform_registry.get("qqonebot")
-                if entry is not None and entry.standalone_sender_fn is not None:
-                    return await entry.standalone_sender_fn(
-                        pconfig,
-                        chat_id,
-                        message,
-                        thread_id=thread_id,
-                        media_files=media_files,
-                        force_document=force_document,
-                    )
-            return await orig_send_to_platform(platform, pconfig, chat_id, message, thread_id,
-                                               media_files, force_document, *args, **kwargs)
-
-        smt._send_to_platform = patched_send_to_platform
-        logger.info("Successfully monkeypatched send_message_tool._send_to_platform for qqonebot")
-    except Exception as e:
-        logger.warning(f"Failed to monkeypatch send_message_tool._send_to_platform for qqonebot: {e}")
-
+    from gateway.platform_registry import PlatformEntry
     from qqonebot import QQAdapter, check_qq_requirements
-    
+
+    options = {}
+    if hasattr(PlatformEntry, "parse_target_ref_fn"):
+        options["parse_target_ref_fn"] = _qq_explicit
+    # Hermes added the media routing policy after native target parsing.
+    if hasattr(PlatformEntry, "standalone_send"):
+        from gateway.platforms.send_targets import StandaloneSendPolicy
+
+        options["standalone_send"] = StandaloneSendPolicy(media=True, forward_force_document=True)
+
     ctx.register_platform(
         name="qqonebot",
         label="QQ (OneBot)",
@@ -192,4 +135,5 @@ def register(ctx):
             "Messages support text, images, voice, and file attachments. "
             "Keep responses concise and conversational."
         ),
+        **options,
     )

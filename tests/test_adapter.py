@@ -1,0 +1,148 @@
+"""Offline checks for the installed QQ OneBot adapter. Run from the repository root."""
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import adapter
+import qqonebot as qq
+from gateway.platform_registry import PlatformEntry, platform_registry
+
+
+def make_adapter(**extra):
+    config = qq.PlatformConfig(enabled=True, extra={"allowed_qq_ids": "2", **extra})
+    with patch.object(platform_registry, "is_registered", return_value=True):
+        bot = qq.QQAdapter(config)
+    bot._blacklist_file = ""
+    bot._resolve_group_name = AsyncMock()
+    bot._emoji_like_bg = AsyncMock()
+    bot._friend_poke_bg = AsyncMock()
+    bot.handle_message = AsyncMock()
+    return bot
+
+
+def group_event(message, *, sender=2, bot=1, mid=5):
+    return {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 3,
+        "user_id": sender,
+        "self_id": bot,
+        "message_id": mid,
+        "message": message,
+    }
+
+
+class Registration(unittest.IsolatedAsyncioTestCase):
+    async def test_hermes_target_and_media_registration(self):
+        from gateway.outbound import send
+        from gateway.outbound.targets import resolve_send_target
+
+        ctx = Mock()
+        original_send = send._send_to_platform
+        adapter.register(ctx)
+        entry = PlatformEntry(**ctx.register_platform.call_args.kwargs)
+        self.assertIs(send._send_to_platform, original_send)
+        entry.standalone_sender_fn = AsyncMock(return_value={"success": True})
+        with (
+            patch.object(platform_registry, "get", return_value=entry),
+            patch.object(platform_registry, "is_registered", return_value=True),
+        ):
+            self.assertEqual(resolve_send_target("qqonebot", "qq_group_3_2:3"), ("qq_group_3_2", "3", None))
+            self.assertEqual(resolve_send_target("qqonebot", "qq_2"), ("qq_2", None, None))
+            files = [("photo.png", False)]
+            result = await send._send_to_platform(
+                qq.Platform("qqonebot"), None, "qq_2", "", media_files=files
+            )
+        self.assertTrue(result["success"])
+        self.assertEqual(entry.standalone_sender_fn.await_args.kwargs["media_files"], files)
+
+    def test_hermes_without_media_policy_keeps_native_target_parser(self):
+        ctx = Mock()
+        with patch(
+            "gateway.platform_registry.PlatformEntry", type("Entry", (), {"parse_target_ref_fn": None})
+        ):
+            adapter.register(ctx)
+        options = ctx.register_platform.call_args.kwargs
+        self.assertNotIn("standalone_send", options)
+        self.assertIs(options["standalone_sender_fn"], adapter.qqonebot_standalone_sender)
+        parse = options["parse_target_ref_fn"]
+        self.assertEqual(parse("qq_group_3:3"), ("qq_group_3", "3"))
+        self.assertEqual(parse("qq_2"), ("qq_2", None))
+        self.assertIsNone(parse("other"))
+
+
+class Routing(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = make_adapter(connections=[{"bot_self_id": 1}, {"name": "other", "bot_self_id": "4"}])
+        self.first, self.other = self.bot._ws_clients.values()
+
+    async def test_unnamed_connection_is_started(self):
+        self.bot._ws_loop = AsyncMock()
+        with patch.object(self.bot, "_wire_plugin_handlers", create=True):
+            await self.bot.connect()
+            await asyncio.sleep(0)
+            await self.bot.disconnect()
+        calls = self.bot._ws_loop.await_args_list
+        self.assertEqual([call.args[1] for call in calls], [self.first, self.other])
+
+    async def test_long_reply_uses_routed_bot_with_and_without_history(self):
+        ok = {"status": "ok", "data": {"message_id": 7}}
+        self.first.send_group_forward_msg = AsyncMock(return_value=ok)
+        self.other.send_group_forward_msg = AsyncMock(return_value=ok)
+        text = "x" * (qq.MAX_MESSAGE_LENGTH + 1)
+        self.bot._bot_self_id = "4"
+        self.assertTrue((await self.bot.send("qq_group_3", text)).success)
+        self.assertEqual(self.first.send_group_forward_msg.await_args.args[1][0]["data"]["uin"], 1)
+        event = group_event([{"type": "at", "data": {"qq": 4}}, qq._text_segment("hello")], bot=4)
+        await self.bot._handle_message_event(event, self.other)
+        self.bot._bot_self_id = "1"
+        self.assertTrue((await self.bot.send("qq_group_3", text, reply_to="5")).success)
+        target, nodes = self.other.send_group_forward_msg.await_args.args
+        self.assertEqual(target, "3")
+        self.assertEqual(nodes[0]["data"], {"id": 5})
+        self.assertEqual(nodes[1]["data"]["uin"], 4)
+
+    async def test_share_dedup_chat_allowlist_and_hot_blacklist(self):
+        url = "https://b23.tv/sample"
+        self.bot.group_video_links = Mock(return_value=[url])
+        publish = self.bot._platform_event_handler = AsyncMock()
+        event = group_event([qq._text_segment("private text " + url)], sender=9)
+        await self.bot._handle_message_event(event, self.first)
+        await self.bot._handle_message_event(event, self.first)
+        publish.assert_awaited_once()
+        payload = publish.await_args.args[0]["payload"]
+        self.assertEqual(payload["message"], url)
+        self.assertEqual(payload["connection"], "conn-0")
+        await self.bot._handle_message_event({**event, "self_id": 4}, self.other)
+        self.assertEqual(publish.await_args.args[0]["payload"]["connection"], "other")
+        await self.bot._handle_message_event(group_event("[CQ:at,qq=1] hello", sender=9, mid=6), self.first)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "blacklist"
+            self.bot._blacklist_file = str(path)
+            path.write_text("9 # blocked")
+            await self.bot._handle_message_event({**event, "message_id": 7}, self.first)
+            self.assertEqual(publish.await_count, 2)
+            path.write_text("")
+            await self.bot._handle_message_event({**event, "message_id": 8}, self.first)
+        self.assertEqual(publish.await_count, 3)
+        self.bot.handle_message.assert_not_awaited()
+
+    async def test_napcat_file_url_uses_receiving_connection_and_filename(self):
+        url = "https://example.com/download"
+        result = {"status": "ok", "data": {"url": url}}
+        self.other.get_group_file_url = AsyncMock(return_value=result)
+        self.other.get_private_file_url = AsyncMock(return_value=result)
+        segments = [{"type": "file", "data": {"file_id": "abc", "file": "notes.txt"}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "notes.txt"
+            path.write_text("document")
+            self.bot._download_media = AsyncMock(return_value=str(path))
+            for group in ("3", ""):
+                files, types = await self.bot._parse_media_segments(segments, group, self.other)
+                self.bot._download_media.assert_awaited_with(url, "file", filename="notes.txt")
+                self.assertIn("document", self.bot._inject_file_content("question", files, types))
+        self.other.get_group_file_url.assert_awaited_once_with("3", "abc")
+        self.other.get_private_file_url.assert_awaited_once_with("abc")
