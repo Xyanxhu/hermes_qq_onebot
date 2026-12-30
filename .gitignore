@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
 *.bak
+*.py.bak-*
+*.py.bak.*
 *.owner_backup
 .vscode

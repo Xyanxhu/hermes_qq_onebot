@@ -92,27 +92,56 @@ async def qqonebot_standalone_sender(pconfig, chat_id, message, thread_id=None, 
 
 def register(ctx):
     """Plugin entry point — called by the Hermes plugin system."""
-    # Monkeypatch send_message_tool to recognize qqonebot explicit IDs
+    # Monkeypatch send_message_tool to recognize qqonebot explicit IDs.
+    # Hermes v0.22 replaced _parse_target_ref(platform, ref) -> (chat_id, thread_id, ok)
+    # with _resolve_tool_target(target) -> (platform, chat_id, thread_id, error);
+    # patch whichever this Hermes has.
+    def _qq_explicit(target_ref):
+        if target_ref and target_ref.startswith(("qq_group_", "qq_")):
+            if ":" in target_ref:
+                c_id, t_id = target_ref.split(":", 1)
+                return c_id, t_id
+            return target_ref, None
+        return None
+
     try:
-        import tools.send_message_tool
-        orig_parse = tools.send_message_tool._parse_target_ref
-        
-        def patched_parse_target_ref(platform_name: str, target_ref: str):
-            if platform_name == "qqonebot":
-                if target_ref.startswith(("qq_group_", "qq_")):
-                    if ":" in target_ref:
-                        c_id, t_id = target_ref.split(":", 1)
-                        return c_id, t_id, True
-                    return target_ref, None, True
-            return orig_parse(platform_name, target_ref)
-        
-        tools.send_message_tool._parse_target_ref = patched_parse_target_ref
-        logger.info("Successfully monkeypatched send_message_tool._parse_target_ref for qqonebot")
+        import tools.send_message_tool as smt
 
-        # Monkeypatch send_to_platform in send_message_tool to bypass official media delivery blocks
-        orig_send_to_platform = tools.send_message_tool._send_to_platform
+        if hasattr(smt, "_resolve_tool_target"):
+            orig_resolve = smt._resolve_tool_target
 
-        async def patched_send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
+            def patched_resolve_tool_target(target, *args, **kwargs):
+                platform_name, _, target_ref = str(target).partition(":")
+                if platform_name.strip().lower() == "qqonebot":
+                    hit = _qq_explicit(target_ref.strip())
+                    if hit:
+                        return "qqonebot", hit[0], hit[1], None
+                return orig_resolve(target, *args, **kwargs)
+
+            smt._resolve_tool_target = patched_resolve_tool_target
+            logger.info("Successfully monkeypatched send_message_tool._resolve_tool_target for qqonebot")
+        else:
+            orig_parse = smt._parse_target_ref
+
+            def patched_parse_target_ref(platform_name: str, target_ref: str):
+                if platform_name == "qqonebot":
+                    hit = _qq_explicit(target_ref)
+                    if hit:
+                        return hit[0], hit[1], True
+                return orig_parse(platform_name, target_ref)
+
+            smt._parse_target_ref = patched_parse_target_ref
+            logger.info("Successfully monkeypatched send_message_tool._parse_target_ref for qqonebot")
+    except Exception as e:
+        logger.warning(f"Failed to monkeypatch send_message_tool target parsing for qqonebot: {e}")
+
+    # Monkeypatch send_to_platform in send_message_tool to bypass official media delivery blocks
+    try:
+        import tools.send_message_tool as smt
+        orig_send_to_platform = smt._send_to_platform
+
+        async def patched_send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
+                                           media_files=None, force_document=False, *args, **kwargs):
             platform_name = platform.value if hasattr(platform, "value") else str(platform)
             if platform_name == "qqonebot" and media_files:
                 from gateway.platform_registry import platform_registry
@@ -126,12 +155,13 @@ def register(ctx):
                         media_files=media_files,
                         force_document=force_document,
                     )
-            return await orig_send_to_platform(platform, pconfig, chat_id, message, thread_id, media_files, force_document)
+            return await orig_send_to_platform(platform, pconfig, chat_id, message, thread_id,
+                                               media_files, force_document, *args, **kwargs)
 
-        tools.send_message_tool._send_to_platform = patched_send_to_platform
+        smt._send_to_platform = patched_send_to_platform
         logger.info("Successfully monkeypatched send_message_tool._send_to_platform for qqonebot")
     except Exception as e:
-        logger.warning(f"Failed to monkeypatch send_message_tool for qqonebot: {e}")
+        logger.warning(f"Failed to monkeypatch send_message_tool._send_to_platform for qqonebot: {e}")
 
     from qqonebot import QQAdapter, check_qq_requirements
     

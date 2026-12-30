@@ -71,12 +71,23 @@ from gateway.platforms.helpers import MessageDeduplicator
 
 logger = logging.getLogger(__name__)
 
-# Module-level WS client reference for external access (e.g. send_message tool)
-_global_ws_client: Optional["_OneBotWSClient"] = None
+# Module-level WS clients for external access (e.g. send_message tool).
+# Multi-connection: key = bot_self_id (or connection name as fallback).
+_global_ws_clients: Dict[str, "_OneBotWSClient"] = {}
 
-def get_ws_client() -> Optional["_OneBotWSClient"]:
-    """Get the global OneBot WS client instance, if connected."""
-    return _global_ws_client
+def get_ws_client(bot_id: Optional[str] = None) -> Optional["_OneBotWSClient"]:
+    """Get a OneBot WS client instance.
+
+    Args:
+        bot_id: Bot QQ ID. If given, return the client for that bot.
+                If None, return the first available client (backward compat).
+    """
+    if not _global_ws_clients:
+        return None
+    if bot_id and bot_id in _global_ws_clients:
+        return _global_ws_clients[bot_id]
+    # Fallback: return the first available client
+    return next(iter(_global_ws_clients.values()), None)
 
 
 def check_qq_requirements() -> bool:
@@ -89,7 +100,7 @@ def check_qq_requirements() -> bool:
 
 # 全局常量
 MAX_MESSAGE_LENGTH = 4500
-LIKE_EMOJI_IDS = [10024]  # ✨闪光
+LIKE_EMOJI_IDS = [76]  # ✨
 
 # ── 简单的 LRU 缓存（用于防内存泄漏） ────────────────────────────────────────
 
@@ -229,11 +240,13 @@ def _extract_at_qq(segments: List[dict], bot_self_id: str) -> Optional[str]:
 class _OneBotWSClient:
     """Send OneBot API calls over the same WebSocket connection."""
     
-    def __init__(self):
+    def __init__(self, http_api_url: str = "", access_token: str = ""):
         self._ws: Optional[ClientConnection] = None
         self._pending: Dict[str, asyncio.Future] = {}
         self._echo_counter: int = 0
         self._reverse_mode: bool = False
+        self._http_api_url: str = http_api_url
+        self._access_token: str = access_token
     
     def set_ws(self, ws: Optional[ClientConnection]):
         self._ws = ws
@@ -304,6 +317,12 @@ class _OneBotWSClient:
     async def get_file(self, file_id: str) -> dict:
         return await self.call("get_file", {"file_id": file_id})
 
+    async def get_group_file_url(self, group_id: str, file_id: str) -> dict:
+        return await self.call("get_group_file_url", {"group_id": int(group_id), "file_id": file_id})
+
+    async def get_private_file_url(self, file_id: str) -> dict:
+        return await self.call("get_private_file_url", {"file_id": file_id})
+
     async def get_msg(self, message_id: str) -> dict:
         return await self.call("get_msg", {"message_id": int(message_id)})
 
@@ -346,6 +365,22 @@ class _OneBotWSClient:
         """Poke a friend (私聊搓一搓)."""
         return await self.call("friend_poke", {"user_id": int(user_id)})
 
+    async def http_call(self, action: str, params: dict) -> dict:
+        """Call OneBot API via HTTP — independent of WS, won't block anything."""
+        if not self._http_api_url:
+            return {"status": "failed", "msg": "HTTP API URL not configured for this client"}
+        url = f"{self._http_api_url}/{action}"
+        payload = json.dumps(params).encode()
+        headers = {"Content-Type": "application/json"}
+        if self._access_token:
+            headers["Authorization"] = f"Bearer {self._access_token}"
+        req = urllib.request.Request(url, data=payload, headers=headers)
+        try:
+            resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=30)
+            return json.loads(resp.read().decode())
+        except Exception as e:
+            return {"status": "failed", "msg": str(e)}
+
 
 class _OneBotWSServer:
     """WebSocket server for reverse WS mode — LLBot connects to us."""
@@ -363,11 +398,13 @@ class _OneBotWSServer:
         async def _handler(ws):
             # Auth check
             if self._access_token:
-                token = ws.request_headers.get("Authorization", "").removeprefix("Bearer ")
+                request = getattr(ws, "request", ws)
+                headers = getattr(request, "headers", None) or getattr(ws, "request_headers", {})
+                token = headers.get("Authorization", "").removeprefix("Bearer ")
                 if not token:
                     try:
                         from urllib.parse import parse_qs, urlparse
-                        qs = parse_qs(urlparse(ws.request.path).query)
+                        qs = parse_qs(urlparse(request.path).query)
                         token = (qs.get("access_token", [""])[0])
                     except Exception as e:
                         logger.debug("[qq] Reverse WS: Failed to parse token from query string: %s", e)
@@ -378,8 +415,9 @@ class _OneBotWSServer:
             logger.info("[qq] Reverse WS client connected: %s", ws.remote_address)
             self._client_ws = ws
             self._ws_client.set_ws(ws)
-            global _global_ws_client
-            _global_ws_client = self._ws_client
+            global _global_ws_clients
+            # Register under connection name as fallback; bot_self_id is set when events arrive
+            _global_ws_clients[str(id(self._ws_client))] = self._ws_client
 
             try:
                 async for message in ws:
@@ -394,7 +432,7 @@ class _OneBotWSServer:
                         elif post_type == "meta":
                             pass  # lifecycle/heartbeat — ignore
                         else:
-                            await self._event_handler(data)
+                            await self._event_handler(data, self._ws_client)
                     except json.JSONDecodeError:
                         logger.debug("[qq] Reverse WS: non-JSON message: %s", message[:200])
                     except Exception as e:
@@ -436,31 +474,69 @@ class QQAdapter(BasePlatformAdapter):
         super().__init__(config, Platform("qqonebot"))
         extra = config.extra or {}
 
-        # WebSocket config
-        self._ws_host: str = extra.get("ws_host", "127.0.0.1")
-        self._ws_port: int = int(extra.get("ws_port", 3001))
-        self._ws_path: str = extra.get("ws_path", "/onebot/v11/ws")
-        ws_url_override = os.getenv("QQ_WS_URL", "")
-        if ws_url_override:
-            self._ws_url = ws_url_override
+        # Parse connections: new multi-connection format or fallback to flat config
+        raw_connections = extra.get("connections")
+        if raw_connections and isinstance(raw_connections, list):
+            self._connections: List[dict] = []
+            for conn in raw_connections:
+                if not isinstance(conn, dict):
+                    continue
+                self._connections.append(conn)
         else:
-            self._ws_url = f"ws://{self._ws_host}:{self._ws_port}{self._ws_path}"
+            # Backward compat: build single connection from flat config
+            conn = {
+                "name": "default",
+                "ws_host": extra.get("ws_host", "127.0.0.1"),
+                "ws_port": int(extra.get("ws_port", 3001)),
+                "ws_path": extra.get("ws_path", "/"),
+                "access_token": extra.get("access_token", "") or os.getenv("QQ_ACCESS_TOKEN", ""),
+                "http_api_url": extra.get("http_api_url", "") or os.getenv("QQ_HTTP_API_URL", ""),
+                "reverse_mode": extra.get("reverse_mode", False) or os.getenv("QQ_REVERSE_MODE", "").lower() == "true",
+                "reverse_host": extra.get("reverse_host", "0.0.0.0"),
+                "reverse_port": int(extra.get("reverse_port", 6700)),
+                "bot_self_id": extra.get("bot_self_id", "") or os.getenv("QQ_BOT_SELF_ID", ""),
+            }
+            # Apply env overrides
+            ws_url_override = os.getenv("QQ_WS_URL", "")
+            if ws_url_override:
+                conn["ws_url_override"] = ws_url_override
+            self._connections = [conn]
 
-        # Auth
-        self._access_token: str = extra.get("access_token", "") or os.getenv("QQ_ACCESS_TOKEN", "")
-        self._bot_self_id: str = extra.get("bot_self_id", "") or os.getenv("QQ_BOT_SELF_ID", "")
-        self._http_api_url: str = extra.get("http_api_url", "") or os.getenv("QQ_HTTP_API_URL", "")
+        # Create per-connection _OneBotWSClient instances
+        # key = connection name, value = _OneBotWSClient
+        self._ws_clients: Dict[str, "_OneBotWSClient"] = {}
+        # key = bot_self_id (populated when events arrive), value = _OneBotWSClient
+        self._bot_clients: Dict[str, "_OneBotWSClient"] = {}
+        # WS servers for reverse mode (list of _OneBotWSServer)
+        self._ws_servers: List["_OneBotWSServer"] = []
+        # WS tasks for forward mode (list of asyncio.Task)
+        self._ws_tasks: List[asyncio.Task] = []
 
+        for conn_cfg in self._connections:
+            conn_name = conn_cfg.get("name", f"conn-{len(self._ws_clients)}")
+            http_url = conn_cfg.get("http_api_url", "")
+            token = conn_cfg.get("access_token", "")
+            client = _OneBotWSClient(http_api_url=http_url, access_token=token)
+            client._reverse_mode = conn_cfg.get("reverse_mode", False)
+            self._ws_clients[conn_name] = client
+            # Pre-register bot_self_id if configured
+            bot_sid = conn_cfg.get("bot_self_id", "")
+            if bot_sid:
+                self._bot_clients[bot_sid] = client
+
+        # Backward compat: self._ws_client points to first client (for any legacy code paths)
+        self._ws_client = next(iter(self._ws_clients.values()), None) if self._ws_clients else None
+
+        # Legacy attrs for backward compat with any code referencing self._http_api_url etc.
+        # In multi-connection mode these come from the first connection.
+        first_conn = self._connections[0] if self._connections else {}
+        self._http_api_url: str = first_conn.get("http_api_url", "") or os.getenv("QQ_HTTP_API_URL", "")
+        self._access_token: str = first_conn.get("access_token", "") or os.getenv("QQ_ACCESS_TOKEN", "")
+        # bot_self_id is per-event in multi-connection mode; this is a legacy fallback
+        self._bot_self_id: str = first_conn.get("bot_self_id", "") or os.getenv("QQ_BOT_SELF_ID", "")
 
         # Internal state
         self._ws: Optional[ClientConnection] = None
-        self._ws_task: Optional[asyncio.Task] = None
-        self._ws_client = _OneBotWSClient()
-        self._ws_server: Optional[_OneBotWSServer] = None
-        self._reverse_mode: bool = extra.get("reverse_mode", False) or os.getenv("QQ_REVERSE_MODE", "").lower() == "true"
-        self._ws_client._reverse_mode = self._reverse_mode
-        self._reverse_host: str = extra.get("reverse_host", "0.0.0.0")
-        self._reverse_port: int = int(extra.get("reverse_port", 6700))
         self._dedup = MessageDeduplicator(max_size=2000)
         self._delivery_info = _SimpleLRU(max_size=2000)
         self._background_tasks: Set[asyncio.Task] = set()
@@ -563,53 +639,65 @@ class QQAdapter(BasePlatformAdapter):
 
     # ── Connection lifecycle ────────────────────────────────────────────
 
-    async def connect(self) -> bool:
-        if self._reverse_mode:
-            # 反向 WS 模式：起 server 等 LLBot 连上来
-            self._ws_server = _OneBotWSServer(self._ws_client, self._handle_ws_event)
-            await self._ws_server.start(
-                self._reverse_host, self._reverse_port, self._access_token
-            )
-            self._mark_connected()
-            logger.info("[qq] Reverse WS mode: waiting for LLBot on port %s", self._reverse_port)
-        else:
-            # 正向 WS 模式：连 LLBot
-            self._ws_task = asyncio.create_task(self._ws_loop())
-            self._mark_connected()
-            logger.info("[qq] Connecting to OneBot WebSocket at %s", self._ws_url)
-        if self._http_api_url:
-            logger.info("[qq] HTTP API enabled at %s", self._http_api_url)
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if hasattr(self, "_wire_plugin_handlers"):
+            self._wire_plugin_handlers(self._ws_clients)
+        for conn_cfg in self._connections:
+            conn_name = conn_cfg.get("name", "default")
+            client = self._ws_clients.get(conn_name)
+            if not client:
+                continue
+            access_token = conn_cfg.get("access_token", "")
+            reverse_mode = conn_cfg.get("reverse_mode", False)
+
+            if reverse_mode:
+                # 反向 WS 模式：起 server 等 LLBot 连上来
+                rev_host = conn_cfg.get("reverse_host", "0.0.0.0")
+                rev_port = int(conn_cfg.get("reverse_port", 6700))
+                ws_server = _OneBotWSServer(client, self._handle_ws_event)
+                await ws_server.start(rev_host, rev_port, access_token)
+                self._ws_servers.append(ws_server)
+                logger.info("[qq] Connection '%s': Reverse WS mode on port %s", conn_name, rev_port)
+            else:
+                # 正向 WS 模式：连 LLBot
+                ws_task = asyncio.create_task(self._ws_loop(conn_cfg, client))
+                self._ws_tasks.append(ws_task)
+                ws_url = conn_cfg.get("ws_url_override", "")
+                if not ws_url:
+                    ws_host = conn_cfg.get("ws_host", "127.0.0.1")
+                    ws_port = int(conn_cfg.get("ws_port", 3001))
+                    ws_path = conn_cfg.get("ws_path", "/")
+                    ws_url = f"ws://{ws_host}:{ws_port}{ws_path}"
+                logger.info("[qq] Connection '%s': Connecting to %s", conn_name, ws_url)
+
+        self._mark_connected()
         return True
 
     async def _http_call(self, action: str, params: dict) -> dict:
-        """Call OneBot API via HTTP — independent of WS, won't block anything."""
-        url = f"{self._http_api_url}/{action}"
-        payload = json.dumps(params).encode()
-        headers = {"Content-Type": "application/json"}
-        if self._access_token:
-            headers["Authorization"] = f"Bearer {self._access_token}"
-        req = urllib.request.Request(url, data=payload, headers=headers)
-        try:
-            resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=30)
-            return json.loads(resp.read().decode())
-        except Exception as e:
-            return {"status": "failed", "msg": str(e)}
+        """Call OneBot API via HTTP — deprecated, use ws_client.http_call() instead."""
+        if self._ws_client:
+            return await self._ws_client.http_call(action, params)
+        return {"status": "failed", "msg": "No WS client available"}
 
     async def disconnect(self):
-        if self._ws_server:
-            await self._ws_server.stop()
-            self._ws_server = None
-        if self._ws_task:
-            self._ws_task.cancel()
+        # Stop all reverse WS servers
+        for ws_server in self._ws_servers:
+            await ws_server.stop()
+        self._ws_servers.clear()
+        # Cancel all forward WS tasks
+        for ws_task in self._ws_tasks:
+            ws_task.cancel()
             try:
-                await self._ws_task
+                await ws_task
             except asyncio.CancelledError:
                 pass
-            self._ws_task = None
-        if self._ws:
-            await self._ws.close()
-            self._ws = None
-        self._ws_client.set_ws(None)
+        self._ws_tasks.clear()
+        # Clear all WS clients
+        for client in self._ws_clients.values():
+            client.set_ws(None)
+        global _global_ws_clients
+        _global_ws_clients.clear()
+        self._ws = None
         
         # 优雅地取消所有后台任务并等待其妥善清理
         for task in list(self._background_tasks):
@@ -620,55 +708,75 @@ class QQAdapter(BasePlatformAdapter):
 
     # ── WebSocket loop ──────────────────────────────────────────────────
 
-    async def _ws_loop(self):
-        """Main WebSocket connection loop with auto-reconnect."""
+    async def _ws_loop(self, conn_cfg: dict, client: "_OneBotWSClient"):
+        """Main WebSocket connection loop with auto-reconnect for a single connection."""
+        conn_name = conn_cfg.get("name", "default")
+        access_token = conn_cfg.get("access_token", "")
+        ws_url = conn_cfg.get("ws_url_override", "")
+        if not ws_url:
+            ws_host = conn_cfg.get("ws_host", "127.0.0.1")
+            ws_port = int(conn_cfg.get("ws_port", 3001))
+            ws_path = conn_cfg.get("ws_path", "/")
+            ws_url = f"ws://{ws_host}:{ws_port}{ws_path}"
+
         while True:
             try:
                 headers = {}
-                if self._access_token:
-                    headers["Authorization"] = f"Bearer {self._access_token}"
-                
+                if access_token:
+                    headers["Authorization"] = f"Bearer {access_token}"
+
                 async with websockets.connect(
-                    self._ws_url,
+                    ws_url,
                     additional_headers=headers,
                     ping_interval=30,
                     ping_timeout=10,
                 ) as ws:
                     self._ws = ws
-                    self._ws_client.set_ws(ws)
-                    global _global_ws_client
-                    _global_ws_client = self._ws_client
+                    client.set_ws(ws)
+                    global _global_ws_clients
+                    # Register under connection name (bot_self_id is added when events arrive)
+                    _global_ws_clients[conn_name] = client
+                    # If bot_self_id is pre-configured, register under it too
+                    bot_sid = conn_cfg.get("bot_self_id", "")
+                    if bot_sid:
+                        _global_ws_clients[bot_sid] = client
+                        self._bot_clients[bot_sid] = client
                     self._reconnect_delay = 1.0
-                    logger.info("[qq] WebSocket connected to %s", self._ws_url)
-                    
+                    logger.info("[qq] Connection '%s': WebSocket connected to %s", conn_name, ws_url)
+
                     async for message in ws:
                         try:
                             data = json.loads(message)
                             # Check if it's a response frame (has echo)
                             if "echo" in data:
-                                self._ws_client.handle_response(data)
+                                client.handle_response(data)
                             else:
-                                await self._handle_ws_event(data)
+                                # Register bot_self_id from event data
+                                event_self_id = str(data.get("self_id", ""))
+                                if event_self_id and event_self_id not in self._bot_clients:
+                                    self._bot_clients[event_self_id] = client
+                                    _global_ws_clients[event_self_id] = client
+                                    logger.info("[qq] Connection '%s': registered bot_self_id=%s", conn_name, event_self_id)
+                                await self._handle_ws_event(data, client)
                         except json.JSONDecodeError:
                             logger.debug("[qq] Invalid JSON from WebSocket")
                         except Exception as e:
                             logger.error("[qq] Error handling WS event: %s", e)
-                            
+
             except asyncio.CancelledError:
-                logger.info("[qq] WebSocket loop cancelled")
+                logger.info("[qq] Connection '%s': WebSocket loop cancelled", conn_name)
                 break
             except websockets.exceptions.ConnectionClosed as e:
-                logger.warning("[qq] WebSocket connection closed: %s", e)
+                logger.warning("[qq] Connection '%s': WebSocket closed: %s", conn_name, e)
             except ConnectionRefusedError:
-                logger.warning("[qq] WebSocket connection refused at %s", self._ws_url)
+                logger.warning("[qq] Connection '%s': WebSocket connection refused at %s", conn_name, ws_url)
             except Exception as e:
-                logger.error("[qq] WebSocket error: %s", e)
-            
-            self._ws = None
-            self._ws_client.set_ws(None)
-            
+                logger.error("[qq] Connection '%s': WebSocket error: %s", conn_name, e)
+
+            client.set_ws(None)
+
             # Reconnect with exponential backoff
-            logger.info("[qq] Reconnecting in %.1fs...", self._reconnect_delay)
+            logger.info("[qq] Connection '%s': Reconnecting in %.1fs...", conn_name, self._reconnect_delay)
             try:
                 await asyncio.sleep(self._reconnect_delay)
             except asyncio.CancelledError:
@@ -677,7 +785,7 @@ class QQAdapter(BasePlatformAdapter):
 
     # ── Event handling ──────────────────────────────────────────────────
 
-    async def _handle_ws_event(self, data: dict):
+    async def _handle_ws_event(self, data: dict, client: Optional["_OneBotWSClient"] = None):
         """Handle incoming WebSocket event from OneBot."""
         post_type = data.get("post_type", "")
 
@@ -685,18 +793,20 @@ class QQAdapter(BasePlatformAdapter):
         bot_self_id = str(data.get("self_id", ""))
         if bot_self_id:
             self._bot_self_id = bot_self_id
+            if client and bot_self_id not in self._bot_clients:
+                self._bot_clients[bot_self_id] = client
 
         if post_type == "message":
             # 后台处理，不阻塞 WS 接收循环
-            task = asyncio.create_task(self._handle_message_event(data))
+            task = asyncio.create_task(self._handle_message_event(data, client))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
         elif post_type == "notice":
-            task = asyncio.create_task(self._handle_notice_event(data))
+            task = asyncio.create_task(self._handle_notice_event(data, client))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
 
-    async def _handle_notice_event(self, data: dict):
+    async def _handle_notice_event(self, data: dict, client: Optional["_OneBotWSClient"] = None):
         """Handle OneBot notice events.
 
         NapCat sends QQ poke as post_type=notice, notice_type=notify,
@@ -715,9 +825,14 @@ class QQAdapter(BasePlatformAdapter):
         if not user_id:
             return
 
+        # Use per-event self_id for poke target check (supports multi-bot)
+        event_self_id = str(data.get("self_id", ""))
+
         # Only a poke aimed at the bot counts as approval.
-        if self._bot_self_id and target_id and target_id != self._bot_self_id:
-            logger.debug("[qq] poke ignored: target=%s bot=%s user=%s group=%s", target_id, self._bot_self_id, user_id, group_id)
+        # Use per-event self_id if available (multi-bot), fall back to legacy self._bot_self_id
+        check_self_id = event_self_id or self._bot_self_id
+        if check_self_id and target_id and target_id != check_self_id:
+            logger.debug("[qq] poke ignored: target=%s bot=%s user=%s group=%s", target_id, check_self_id, user_id, group_id)
             return
 
         if self._is_user_blocked(user_id):
@@ -754,7 +869,7 @@ class QQAdapter(BasePlatformAdapter):
                 count = resolve_gateway_approval(session_key, "once", resolve_all=False)
                 if count:
                     logger.info("[qq] poke-approved %d dangerous command(s): user=%s group=%s session=%s", count, user_id, group_id, session_key)
-                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count))
+                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count, client=client))
                     self._background_tasks.add(task)
                     task.add_done_callback(self._background_tasks.discard)
                     return
@@ -766,54 +881,128 @@ class QQAdapter(BasePlatformAdapter):
                 count = resolve_gateway_approval(session_key, "once", resolve_all=False)
                 if count:
                     logger.info("[qq] poke-approved %d dangerous command(s): user=%s group=%s session=%s", count, user_id, group_id, session_key)
-                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count))
+                    task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=True, count=count, client=client))
                     self._background_tasks.add(task)
                     task.add_done_callback(self._background_tasks.discard)
                     return
 
         logger.info("[qq] poke received but no pending approval matched: user=%s group=%s pending_lengths=%s candidates=%s", user_id, group_id, pending_lengths, candidate_keys)
-        task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=False, count=0))
+        task = asyncio.create_task(self._send_poke_feedback_bg(user_id, group_id, success=False, count=0, client=client))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
-    async def _handle_message_event(self, data: dict):
+    def _group_chat_id(self, group_id: str, user_id: str) -> str:
+        if self._user_isolation:
+            return f"qq_group_{group_id}_{user_id}"
+        return f"qq_group_{group_id}"
+
+    # hermes-video registers its local URL extractor when the plugin is active.
+    group_video_links = None
+
+    async def _publish_group_share(self, message, group_id: str, user_id: str, message_id: str, client):
+        """Publish passive shares through Hermes authorization, outside the chat session."""
+        handler = getattr(self, "_platform_event_handler", None)
+        if handler is None or not group_id.isdecimal() or not user_id.isdecimal():
+            return
+        if isinstance(message, list):
+            message = [s for s in message if s.get("type") in ("text", "json", "xml", "share", "markdown", "music")]
+            if not any(s["type"] != "text" or "://" in s["data"].get("text", "") for s in message):
+                return
+        elif "://" not in message and not re.search(r"\[CQ:(?:json|xml|share|markdown|music),", message):
+            return
+
+        # Outside the chat allowlist, publish only supported video URLs, never the raw text or card.
+        if not self._is_user_allowed(user_id):
+            if self.group_video_links is None:
+                return
+            urls = self.group_video_links(group_id, message)
+            if not urls:
+                return
+            message = "\n".join(urls)
+
+        # Do not guess another bot when several connections can see the same group.
+        if client is None and len(self._ws_clients) == 1:
+            client = self._ws_client
+        connection = next((name for name, ws in self._ws_clients.items() if ws is client), None)
+        if connection is None:
+            return
+        source = self.build_source(
+            chat_id=self._group_chat_id(group_id, user_id), chat_type="group", thread_id=group_id,
+            user_id=user_id, message_id=message_id or None,
+        )
+        if source.is_bot:
+            return
+        await handler({
+            "platform": "qqonebot", "event_type": "group_share",
+            "payload": {"group_id": group_id, "message_id": message_id, "message": message,
+                        "connection": connection},
+        }, source)
+
+    async def _handle_message_event(self, data: dict, client: Optional["_OneBotWSClient"] = None):
         message_type = data.get("message_type", "")
         user_id = str(data.get("user_id", ""))
-        raw_message = data.get("raw_message", "")
-        message_id = str(data.get("message_id", ""))
+        raw_message = data.get("raw_message") or ""
+        message_id = str(data["message_id"]) if data.get("message_id") is not None else ""
         group_id = str(data.get("group_id", "")) if message_type == "group" else ""
-        sender = data.get("sender", {})
+        sender = data.get("sender") or {}
         nickname = sender.get("nickname", "") or user_id
 
-        # Robust segment parsing
-        message_segments = data.get("message", [])
-        if not isinstance(message_segments, list):
-            message_segments = []
+        # Per-event bot self_id (supports multi-bot)
+        event_self_id = str(data.get("self_id", ""))
+        incoming_client = client or self._bot_clients.get(event_self_id)
+        if not client:
+            # Fallback: try to find client by event self_id or use first available
+            if event_self_id and event_self_id in self._bot_clients:
+                client = self._bot_clients[event_self_id]
+            elif self._bot_clients:
+                client = next(iter(self._bot_clients.values()))
+            else:
+                client = self._ws_client
+
+        # OneBot v11 supports both array messages and CQ strings.
+        message = data.get("message")
+        message_segments = []
+        if isinstance(message, list):
+            message_segments = [
+                s for s in message if isinstance(s, dict) and isinstance(s.get("data"), dict)
+            ]
+        elif isinstance(message, str) and not raw_message:
+            raw_message = message
 
         # Deduplication
-        dedup_key = f"qq:{message_id}" if message_id else f"qq:{user_id}:{raw_message[:100]}"
+        chat = f"group:{group_id}" if message_type == "group" else f"private:{user_id}"
+        identity = message_id or f"{user_id}:{hash(raw_message or str(message_segments))}"
+        dedup_key = f"qq:{event_self_id}:{chat}:{identity}"
         if self._dedup.is_duplicate(dedup_key):
             return
 
-        # Self-messages filter
-        if user_id == self._bot_self_id:
+        # Self-messages filter — use per-event self_id for multi-bot support
+        check_self_id = event_self_id or self._bot_self_id
+        if check_self_id and user_id == check_self_id:
             return
 
         # User blacklist filter (hot-reload from file)
         if self._is_user_blocked(user_id):
             return
 
-        # User allowlist filter (skip all processing for non-allowed users)
-        if not self._is_user_allowed(user_id):
-            return
-
         # @Mention detection in groups (early filter)
         if message_type == "group":
-            has_at = _extract_at_qq(message_segments, self._bot_self_id)
+            has_at = _extract_at_qq(message_segments, check_self_id)
+            if not message_segments and check_self_id:
+                has_at = re.search(
+                    rf"\[CQ:at,(?:[^,\]]+,)*qq={re.escape(str(check_self_id))}(?=,|\])", raw_message
+                )
             text_before_at = _build_onebot_text(raw_message, message_segments)
             has_keyword = self._text_matches_keywords(text_before_at)
             if not has_at and not has_keyword:
+                await self._publish_group_share(
+                    message_segments or raw_message, group_id, user_id, message_id, incoming_client
+                )
                 return
+
+        # Chats, commands and private messages still require the QQ allowlist.
+        if not self._is_user_allowed(user_id):
+            return
 
         # /approve /deny command whitelist — restrict to specified users only
         cmd_text = _build_onebot_text(raw_message, message_segments).strip()
@@ -831,14 +1020,13 @@ class QQAdapter(BasePlatformAdapter):
 
         # Resolve Chat Info
         if message_type == "group":
+            chat_id = self._group_chat_id(group_id, user_id)
             if self._user_isolation:
-                chat_id = f"qq_group_{group_id}_{user_id}"
                 chat_name = f"{self._group_name_cache.get(group_id, f'QQ群{group_id}')}·{display_name}"
             else:
-                chat_id = f"qq_group_{group_id}"
                 chat_name = self._group_name_cache.get(group_id, f"QQ群{group_id}")
             if group_id not in self._group_name_cache:
-                task = asyncio.create_task(self._resolve_group_name(group_id))
+                task = asyncio.create_task(self._resolve_group_name(group_id, client=client))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
         else:
@@ -855,15 +1043,15 @@ class QQAdapter(BasePlatformAdapter):
         text = _build_onebot_text(raw_message, message_segments)
 
         # 1.5. 如果是合并转发消息，异步获取实际内容
-        forward_content = await self._try_fetch_forward_content(message_segments)
+        forward_content = await self._try_fetch_forward_content(message_segments, client=client)
         if forward_content:
             text = forward_content
 
         # 2. 解析主消息的媒体附件
-        media_urls, media_types = await self._parse_media_segments(message_segments)
+        media_urls, media_types = await self._parse_media_segments(message_segments, group_id=group_id if message_type == "group" else "", client=client)
 
         # 3. 解析回复的消息体（包含回复消息体的附件下载）
-        reply_to_id, reply_to_text, rep_urls, rep_types = await self._parse_reply_message(message_segments)
+        reply_to_id, reply_to_text, rep_urls, rep_types = await self._parse_reply_message(message_segments, group_id=group_id if message_type == "group" else "", client=client)
         if reply_to_id:
             media_urls.extend(rep_urls)
             media_types.extend(rep_types)
@@ -894,6 +1082,7 @@ class QQAdapter(BasePlatformAdapter):
             "reply_to": message_id,
             "group_id": group_id,
             "user_id": user_id,
+            "bot_self_id": str(data.get("self_id", "")),
         })
 
         event = MessageEvent(
@@ -907,10 +1096,10 @@ class QQAdapter(BasePlatformAdapter):
                 if message_type == "group":
                     # 群聊：表情回应
                     emoji_id = random.choice(LIKE_EMOJI_IDS)
-                    task = asyncio.create_task(self._emoji_like_bg(message_id, emoji_id))
+                    task = asyncio.create_task(self._emoji_like_bg(message_id, emoji_id, client=client))
                 else:
                     # 私聊：搓一搓
-                    task = asyncio.create_task(self._friend_poke_bg(user_id))
+                    task = asyncio.create_task(self._friend_poke_bg(user_id, client=client))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
             except Exception as e:
@@ -918,7 +1107,7 @@ class QQAdapter(BasePlatformAdapter):
 
         await self.handle_message(event)
 
-    async def _parse_media_segments(self, message_segments: List[dict]) -> tuple[List[str], List[str]]:
+    async def _parse_media_segments(self, message_segments: List[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[List[str], List[str]]:
         """提取消息段中的所有媒体附件，并下载到本地"""
         media_urls = []
         media_types = []
@@ -947,14 +1136,17 @@ class QQAdapter(BasePlatformAdapter):
                 else:
                     # 兜底：用 file_id 或 file 字段调 get_file
                     local_path = None
+                    ws_client = client or self._ws_client
                     for candidate in [data_block.get("file_id", ""), data_block.get("file", "")]:
                         if not candidate:
                             continue
                         try:
-                            if self._http_api_url:
-                                file_info = await self._http_call("get_file", {"file_id": candidate})
+                            if ws_client and ws_client._http_api_url:
+                                file_info = await ws_client.http_call("get_file", {"file_id": candidate})
+                            elif ws_client:
+                                file_info = await ws_client.get_file(candidate)
                             else:
-                                file_info = await self._ws_client.get_file(candidate)
+                                continue
                             if file_info.get("status") == "ok":
                                 fp = file_info.get("data", {}).get("file", "")
                                 if fp and os.path.isfile(fp):
@@ -966,8 +1158,8 @@ class QQAdapter(BasePlatformAdapter):
                     local_path = None
                 default_mime = "video/mp4"
             elif seg_type == "file":
-                logger.warning("[qq] FILE: path=%s url=%s file_id=%s",
-                    data_block.get("path",""), data_block.get("url",""), data_block.get("file_id",""))
+                logger.warning("[qq] FILE: path=%s url=%s file_id=%s group_id=%s",
+                    data_block.get("path",""), data_block.get("url",""), data_block.get("file_id",""), group_id)
                 local_path = data_block.get("path", "")
                 if local_path and os.path.isfile(local_path):
                     pass  # 直接用
@@ -975,25 +1167,49 @@ class QQAdapter(BasePlatformAdapter):
                     local_path = urllib.parse.urlparse(url).path
                 elif url and url.startswith(("http://", "https://")):
                     local_path = await self._download_media(url, "file")
-                # NEED ATTENTION
                 else:
-                    # 兜底：用 file_id 或 file 字段调 get_file
+                    # NapCat 4.17 的 file 段 url/path 均为空，只给 file_id。
+                    # 主动调 get_group_file_url / get_private_file_url 取 ftn 直链再下载。
+                    # （get_file 在 NapCat 4.17 上不响应，故不再依赖它）
                     local_path = None
-                    for candidate in [data_block.get("file_id", ""), data_block.get("file", "")]:
-                        if not candidate:
-                            continue
+                    fid = data_block.get("file_id", "")
+                    dl_url = ""
+                    if fid:
                         try:
-                            if self._http_api_url:
-                                file_info = await self._http_call("get_file", {"file_id": candidate})
+                            ws_client = client or self._ws_client
+                            if ws_client:
+                                if group_id:
+                                    info = await ws_client.get_group_file_url(group_id, fid)
+                                else:
+                                    info = await ws_client.get_private_file_url(fid)
+                                if info.get("status") == "ok":
+                                    dl_url = info.get("data", {}).get("url", "")
                             else:
-                                file_info = await self._ws_client.get_file(candidate)
-                            if file_info.get("status") == "ok":
-                                fp = file_info.get("data", {}).get("file", "")
-                                if fp and os.path.isfile(fp):
-                                    local_path = fp
-                                    break
+                                logger.debug("[qq] No WS client available for file URL fetch")
                         except Exception as e:
-                            logger.debug("[qq] get_file failed candidate=%s: %s", candidate, e)
+                            logger.warning("[qq] get_*_file_url failed file_id=%s: %s", fid, e)
+                    if dl_url:
+                        local_path = await self._download_media(dl_url, "file", filename=data_block.get("file", ""))
+                    if not local_path:
+                        # 最后兜底：get_file（NapCat 4.17 多半不响应，但保留兼容旧版/HTTP）
+                        for candidate in [data_block.get("file_id", ""), data_block.get("file", "")]:
+                            if not candidate:
+                                continue
+                            try:
+                                ws_client = client or self._ws_client
+                                if ws_client and ws_client._http_api_url:
+                                    file_info = await ws_client.http_call("get_file", {"file_id": candidate})
+                                elif ws_client:
+                                    file_info = await ws_client.get_file(candidate)
+                                else:
+                                    continue
+                                if file_info.get("status") == "ok":
+                                    fp = file_info.get("data", {}).get("file", "")
+                                    if fp and os.path.isfile(fp):
+                                        local_path = fp
+                                        break
+                            except Exception as e:
+                                logger.debug("[qq] get_file failed candidate=%s: %s", candidate, e)
                 if local_path and (not os.path.isabs(local_path) or not os.path.isfile(local_path)):
                     local_path = None
 
@@ -1015,7 +1231,7 @@ class QQAdapter(BasePlatformAdapter):
                 
         return media_urls, media_types
 
-    async def _parse_reply_message(self, message_segments: List[dict]) -> tuple[Optional[str], Optional[str], List[str], List[str]]:
+    async def _parse_reply_message(self, message_segments: List[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[Optional[str], Optional[str], List[str], List[str]]:
         """解析回复的消息体，返回 (回复ID, 回复文本, 回复包含的媒体路径, 回复包含的媒体类型)"""
         reply_seg = next((s for s in message_segments if s.get("type") == "reply"), None)
         replied_msg_id = str(reply_seg.get("data", {}).get("id", "")) if reply_seg else ""
@@ -1028,7 +1244,10 @@ class QQAdapter(BasePlatformAdapter):
         media_types = []
 
         try:
-            replied = await self._ws_client.get_msg(replied_msg_id)
+            ws_client = client or self._ws_client
+            if not ws_client:
+                return replied_msg_id, None, [], []
+            replied = await ws_client.get_msg(replied_msg_id)
             if replied.get("status") == "ok":
                 orig = replied.get("data", {})
                 orig_segments = orig.get("message", [])
@@ -1036,10 +1255,10 @@ class QQAdapter(BasePlatformAdapter):
                 if isinstance(orig_segments, list):
                     reply_to_text = _build_onebot_text(orig.get("raw_message", ""), orig_segments)
                     # 复用刚才分离出去的 _parse_media_segments，大幅消减代码冗余！
-                    media_urls, media_types = await self._parse_media_segments(orig_segments)
+                    media_urls, media_types = await self._parse_media_segments(orig_segments, group_id=group_id, client=client)
                     
                     # 如果回复的消息是合并转发，尝试获取实际内容
-                    orig_forward = await self._try_fetch_forward_content(orig_segments)
+                    orig_forward = await self._try_fetch_forward_content(orig_segments, client=client)
                     if orig_forward:
                         reply_to_text = orig_forward
         except Exception as e:
@@ -1047,7 +1266,7 @@ class QQAdapter(BasePlatformAdapter):
 
         return replied_msg_id, reply_to_text, media_urls, media_types
 
-    async def _try_fetch_forward_content(self, message_segments: List[dict]) -> Optional[str]:
+    async def _try_fetch_forward_content(self, message_segments: List[dict], client: Optional["_OneBotWSClient"] = None) -> Optional[str]:
         """尝试获取合并转发消息的实际内容。
         
         如果消息包含合并转发消息(forward)，调用 get_forward_msg API 获取内容。
@@ -1062,11 +1281,12 @@ class QQAdapter(BasePlatformAdapter):
             return "[合并转发消息(无ID)]"
         
         try:
-            logger.debug("[qq] _try_fetch_forward_content forward_id=%s ws_client=%s", forward_id, self._ws_client is not None)
-            if not self._ws_client:
+            ws_client = client or self._ws_client
+            logger.debug("[qq] _try_fetch_forward_content forward_id=%s ws_client=%s", forward_id, ws_client is not None)
+            if not ws_client:
                 return f"[合并转发消息: {forward_id}]"
             
-            result = await self._ws_client.get_forward_msg(forward_id)
+            result = await ws_client.get_forward_msg(forward_id)
             logger.debug("[qq] get_forward_msg result for %s: status=%s", forward_id, result.get("status"))
             if result.get("status") != "ok":
                 return f"[合并转发消息: {forward_id}(获取失败)]"
@@ -1125,60 +1345,81 @@ class QQAdapter(BasePlatformAdapter):
                     logger.debug("[qq] Failed to read document text %s: %s", murl, e)
         return injected_text
 
-    async def _emoji_like_bg(self, message_id: str, emoji_id: int):
+    async def _emoji_like_bg(self, message_id: str, emoji_id: int, client: Optional["_OneBotWSClient"] = None):
         """Send emoji reaction in background without blocking WS event loop."""
         try:
+            ws_client = client or self._ws_client
+            if not ws_client:
+                return
             logger.info("[qq] emoji_like: calling set_msg_emoji_like(msg=%s, emoji_id=%s)", message_id, emoji_id)
-            result = await self._ws_client.set_msg_emoji_like(message_id, emoji_id=emoji_id)
+            result = await ws_client.set_msg_emoji_like(message_id, emoji_id=emoji_id)
             logger.info("[qq] emoji_like result for msg %s: %s", message_id, result)
             if result.get("status") != "ok":
                 logger.warning("[qq] emoji_like failed for msg %s: %s", message_id, result)
         except Exception as e:
             logger.warning("[qq] emoji_like exception for msg %s: %s", message_id, e)
 
-    async def _friend_poke_bg(self, user_id: str):
+    async def _friend_poke_bg(self, user_id: str, client: Optional["_OneBotWSClient"] = None):
         """Poke a friend in background via WS."""
         try:
-            result = await self._ws_client.friend_poke(user_id)
+            ws_client = client or self._ws_client
+            if not ws_client:
+                return
+            result = await ws_client.friend_poke(user_id)
             if result.get("status") != "ok":
                 logger.warning("[qq] friend_poke failed for user %s: %s", user_id, result)
         except Exception as e:
             logger.warning("[qq] friend_poke exception for user %s: %s", user_id, e)
 
-    async def _send_poke_feedback_bg(self, user_id: str, group_id: str, success: bool, count: int = 0):
+    async def _send_poke_feedback_bg(self, user_id: str, group_id: str, success: bool, count: int = 0, client: Optional["_OneBotWSClient"] = None):
         """Send a short textual feedback after poke approval handling."""
         try:
+            ws_client = client or self._ws_client
+            if not ws_client:
+                return
             if success:
                 text = f"已通过戳一戳批准 {count} 个危险命令"
             else:
                 text = "收到了戳一戳，但当前没有可批准的危险命令"
             segments = [{"type": "text", "data": {"text": text}}]
             if group_id:
-                result = await self._ws_client.send_group_msg(group_id, segments)
+                result = await ws_client.send_group_msg(group_id, segments)
             else:
-                result = await self._ws_client.send_private_msg(user_id, segments)
+                result = await ws_client.send_private_msg(user_id, segments)
             if result.get("status") != "ok":
                 logger.warning("[qq] poke feedback send failed: user=%s group=%s result=%s", user_id, group_id, result)
         except Exception as e:
             logger.warning("[qq] poke feedback send exception: user=%s group=%s err=%s", user_id, group_id, e)
 
-    async def _download_media(self, url: str, media_type: str = "image") -> Optional[str]:
-        """Download media from URL safely, without blocking event loop."""
-        
+    async def _download_media(self, url: str, media_type: str = "image", filename: str = "") -> Optional[str]:
+        """Download media from URL safely, without blocking event loop.
+
+        filename: 真实文件名（如 config.json）。ftn 直链没有扩展名，
+        优先用真实文件名的后缀命名，否则文本注入(_inject_file_content)无法识别文件类型。
+        """
+
+        # 优先用真实文件名的扩展名（ftn 直链路径无后缀，否则一律存成 .bin）
+        ext = ""
+        if filename:
+            name_ext = os.path.splitext(filename)[1].lower()
+            if name_ext:
+                ext = name_ext
+
         # Determine extension from URL using urlparse to avoid query parameter issues
-        ext = ".jpg"
-        url_path = urllib.parse.urlparse(url).path.lower()
-        if url_path.endswith(".png"): ext = ".png"
-        elif url_path.endswith(".gif"): ext = ".gif"
-        elif url_path.endswith(".webp"): ext = ".webp"
-        elif url_path.endswith(".ogg"): ext = ".ogg"
-        elif url_path.endswith(".mp3"): ext = ".mp3"
-        elif url_path.endswith(".wav"): ext = ".wav"
-        elif url_path.endswith(".mp4"): ext = ".mp4"
-        elif url_path.endswith(".mov"): ext = ".mov"
-        elif media_type == "audio": ext = ".ogg"
-        elif media_type == "file": ext = ".bin"
-        elif media_type == "video": ext = ".mp4"
+        if not ext:
+            ext = ".jpg"
+            url_path = urllib.parse.urlparse(url).path.lower()
+            if url_path.endswith(".png"): ext = ".png"
+            elif url_path.endswith(".gif"): ext = ".gif"
+            elif url_path.endswith(".webp"): ext = ".webp"
+            elif url_path.endswith(".ogg"): ext = ".ogg"
+            elif url_path.endswith(".mp3"): ext = ".mp3"
+            elif url_path.endswith(".wav"): ext = ".wav"
+            elif url_path.endswith(".mp4"): ext = ".mp4"
+            elif url_path.endswith(".mov"): ext = ".mov"
+            elif media_type == "audio": ext = ".ogg"
+            elif media_type == "file": ext = ".bin"
+            elif media_type == "video": ext = ".mp4"
 
         MAX_BYTES = 10 * 1024 * 1024 if media_type == "image" else (100 * 1024 * 1024 if media_type == "video" else 50 * 1024 * 1024)
 
@@ -1276,11 +1517,16 @@ class QQAdapter(BasePlatformAdapter):
 
     # ── Delivery Helper ─────────────────────────────────────────────────
     
-    def _get_delivery_target(self, chat_id: str) -> tuple[str, str]:
-        """解析并返回通用的 (message_type, target_id) 用于发送回退"""
+    def _get_delivery_target(self, chat_id: str) -> tuple[str, str, Optional["_OneBotWSClient"]]:
+        """解析并返回通用的 (message_type, target_id, ws_client) 用于发送。
+
+        Returns the _OneBotWSClient that should be used to send to this chat_id.
+        Routes by bot_self_id recorded in delivery_info, falling back to first available.
+        """
         delivery = self._delivery_info.get(chat_id, {})
         msg_type = delivery.get("message_type", "")
         target_id = delivery.get("target_id", "")
+        bot_sid = delivery.get("bot_self_id", "")
 
         if not target_id:
             if chat_id.startswith("qq_group_"):
@@ -1301,12 +1547,22 @@ class QQAdapter(BasePlatformAdapter):
                     if info.get("target_id"):
                         msg_type = info["message_type"]
                         target_id = info["target_id"]
+                        bot_sid = bot_sid or info.get("bot_self_id", "")
                         break
                 if not msg_type:
                     # Default to private for bare numeric IDs (direct tool calls)
                     msg_type = "private"
 
-        return msg_type or "private", str(target_id)
+        # Resolve the correct WS client by bot_self_id
+        ws_client: Optional["_OneBotWSClient"] = None
+        if bot_sid and bot_sid in self._bot_clients:
+            ws_client = self._bot_clients[bot_sid]
+        if not ws_client and self._bot_clients:
+            ws_client = next(iter(self._bot_clients.values()))
+        if not ws_client:
+            ws_client = self._ws_client  # backward compat fallback
+
+        return msg_type or "private", str(target_id), ws_client
 
     # ── Forward message helpers ─────────────────────────────────────────
 
@@ -1355,8 +1611,25 @@ class QQAdapter(BasePlatformAdapter):
         message_type = delivery.get("message_type", "")
         target_id = delivery.get("target_id", "")
         
+        ws_client = None
         if not target_id:
-            message_type, target_id = self._get_delivery_target(chat_id)
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
+        else:
+            # Get client from delivery info or fallback
+            bot_sid = delivery.get("bot_self_id", "")
+            if bot_sid and bot_sid in self._bot_clients:
+                ws_client = self._bot_clients[bot_sid]
+            elif self._bot_clients:
+                ws_client = next(iter(self._bot_clients.values()))
+            else:
+                ws_client = self._ws_client
+
+        if not ws_client:
+            return None
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
+        else:
+            # Resolve ws_client from bot_self_id
+            ws_client = self._bot_clients.get(bot_sid, None) or self._ws_client
         
         # Forward message: single node with full content (already collapsed, no need to split)
         nodes = []
@@ -1375,9 +1648,9 @@ class QQAdapter(BasePlatformAdapter):
         
         try:
             if message_type == "group":
-                result = await self._ws_client.send_group_forward_msg(target_id, nodes)
+                result = await ws_client.send_group_forward_msg(target_id, nodes)
             else:
-                result = await self._ws_client.send_private_forward_msg(target_id, nodes)
+                result = await ws_client.send_private_forward_msg(target_id, nodes)
             
             if result.get("status") == "ok" or result.get("retcode", -1) == 0:
                 return SendResult(success=True, message_id=str(result.get("data", {}).get("message_id", "")))
@@ -1401,7 +1674,7 @@ class QQAdapter(BasePlatformAdapter):
             delivery = self._delivery_info.get(chat_id, {})
             message_type = delivery.get("message_type", "")
             if not message_type:
-                message_type, _ = self._get_delivery_target(chat_id)
+                message_type, _, ws_client = self._get_delivery_target(chat_id)
 
             # Try forward message for group chats
             if message_type == "group":
@@ -1417,13 +1690,13 @@ class QQAdapter(BasePlatformAdapter):
                 if not segments:
                     continue
                 try:
-                    msg_type, target_id = self._get_delivery_target(chat_id)
+                    msg_type, target_id, ws_client = self._get_delivery_target(chat_id)
                     if msg_type == "group":
-                        last_result = await self._ws_client.send_group_msg(target_id, segments)
+                        last_result = await ws_client.send_group_msg(target_id, segments)
                     elif msg_type == "private":
-                        last_result = await self._ws_client.send_private_msg(target_id, segments)
+                        last_result = await ws_client.send_private_msg(target_id, segments)
                     else:
-                        last_result = await self._ws_client.send_msg("private", target_id, segments)
+                        last_result = await ws_client.send_msg("private", target_id, segments)
                 except Exception as e:
                     logger.error("[qq] Split send failed: %s", e)
                     return SendResult(success=False, error=str(e))
@@ -1443,14 +1716,14 @@ class QQAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Message is empty after parsing")
 
         try:
-            message_type, target_id = self._get_delivery_target(chat_id)
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
 
             if message_type == "group":
-                result = await self._ws_client.send_group_msg(target_id, segments)
+                result = await ws_client.send_group_msg(target_id, segments)
             elif message_type == "private":
-                result = await self._ws_client.send_private_msg(target_id, segments)
+                result = await ws_client.send_private_msg(target_id, segments)
             else:
-                result = await self._ws_client.send_msg("private", target_id, segments)
+                result = await ws_client.send_msg("private", target_id, segments)
 
             if result.get("status") == "failed" or result.get("retcode", 0) != 0:
                 error_msg = result.get("wording") or result.get("message") or result.get("msg") or "unknown error"
@@ -1472,12 +1745,12 @@ class QQAdapter(BasePlatformAdapter):
         segments.append(_image_segment(image_url))
 
         try:
-            message_type, target_id = self._get_delivery_target(chat_id)
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
 
             if message_type == "group":
-                result = await self._ws_client.send_group_msg(target_id, segments)
+                result = await ws_client.send_group_msg(target_id, segments)
             else:
-                result = await self._ws_client.send_private_msg(target_id, segments)
+                result = await ws_client.send_private_msg(target_id, segments)
             return SendResult(success=result.get("retcode", 0) == 0)
         except Exception as e:
             return SendResult(success=False, error=str(e))
@@ -1496,16 +1769,16 @@ class QQAdapter(BasePlatformAdapter):
                 pass
 
         segments = [_image_segment(image_path)]
-        message_type, target_id = self._get_delivery_target(chat_id)
+        message_type, target_id, ws_client = self._get_delivery_target(chat_id)
 
         # Prefer HTTP API for images — reverse WS never returns echo for them
-        if self._http_api_url:
+        if ws_client._http_api_url:
             try:
                 params = {
                     "group_id" if message_type == "group" else "user_id": int(target_id),
                     "message": segments,
                 }
-                result = await self._http_call("send_group_msg" if message_type == "group" else "send_private_msg", params)
+                result = await ws_client.http_call("send_group_msg" if message_type == "group" else "send_private_msg", params)
                 retcode = result.get("retcode", -1)
                 # retcode 0 = success; retcode 200 = invoke timeout but image was actually sent
                 if retcode in (0, 200):
@@ -1523,9 +1796,9 @@ class QQAdapter(BasePlatformAdapter):
 
         try:
             if message_type == "group":
-                result = await self._ws_client.send_group_msg(target_id, segments)
+                result = await ws_client.send_group_msg(target_id, segments)
             else:
-                result = await self._ws_client.send_private_msg(target_id, segments)
+                result = await ws_client.send_private_msg(target_id, segments)
             # Check for API-level failure (no retcode in timeout/error responses)
             if result.get("status") == "failed":
                 msg = result.get("msg", "unknown error")
@@ -1568,12 +1841,12 @@ class QQAdapter(BasePlatformAdapter):
         
         segments = [_record_segment(audio_path)]
         try:
-            message_type, target_id = self._get_delivery_target(chat_id)
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
             
             if message_type == "group":
-                await self._ws_client.send_group_msg(target_id, segments)
+                await ws_client.send_group_msg(target_id, segments)
             else:
-                await self._ws_client.send_private_msg(target_id, segments)
+                await ws_client.send_private_msg(target_id, segments)
             return SendResult(success=True)
         except Exception as e:
             return SendResult(success=False, error=str(e))
@@ -1584,18 +1857,18 @@ class QQAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="client not ready")
         
         try:
-            message_type, target_id = self._get_delivery_target(chat_id)
+            message_type, target_id, ws_client = self._get_delivery_target(chat_id)
 
             if caption and caption.strip():
                 if message_type == "group":
-                    await self._ws_client.send_group_msg(target_id, [_text_segment(caption)])
+                    await ws_client.send_group_msg(target_id, [_text_segment(caption)])
                 else:
-                    await self._ws_client.send_private_msg(target_id, [_text_segment(caption)])
+                    await ws_client.send_private_msg(target_id, [_text_segment(caption)])
                     
             if message_type == "group":
-                result = await self._ws_client.upload_group_file(target_id, path)
+                result = await ws_client.upload_group_file(target_id, path)
             else:
-                result = await self._ws_client.upload_private_file(target_id, path)
+                result = await ws_client.upload_private_file(target_id, path)
                 
             if result.get("status") == "failed":
                 return SendResult(success=False, error=result.get("wording", "upload failed"))
@@ -1603,11 +1876,12 @@ class QQAdapter(BasePlatformAdapter):
         except Exception as e:
             return SendResult(success=False, error=str(e))
 
-    async def _resolve_group_name(self, group_id: str):
-        if not self._ws_client or group_id in self._group_name_cache:
+    async def _resolve_group_name(self, group_id: str, client: Optional["_OneBotWSClient"] = None):
+        ws_client = client or self._ws_client
+        if not ws_client or group_id in self._group_name_cache:
             return
         try:
-            result = await self._ws_client.get_group_info(group_id)
+            result = await ws_client.get_group_info(group_id)
             data = result.get("data", {})
             name = data.get("group_name", "")
             if name:
