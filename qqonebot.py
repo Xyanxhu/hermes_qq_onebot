@@ -67,6 +67,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
     cache_image_from_bytes,
+    cache_image_from_url,
 )
 from gateway.platforms.helpers import MessageDeduplicator
 
@@ -188,11 +189,79 @@ def _build_onebot_message(
 
 # ── Incoming message parsing ────────────────────────────────────────────────
 
+_CQ_SEGMENT = re.compile(r"\[CQ:(\w+)(?:,([^\]]*))?\]")
+
+
+def _message_segments(message, *, forwarded: bool = False) -> list[dict]:
+    """Normalize OneBot arrays and CQ strings without trusting CQ file paths."""
+    if isinstance(message, list):
+        return [s for s in message if isinstance(s, dict) and isinstance(s.get("data"), dict)]
+    if not isinstance(message, str):
+        return []
+
+    def unescape(value):
+        return value.replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+
+    segments = []
+    start = 0
+    for match in _CQ_SEGMENT.finditer(message):
+        if match.start() > start:
+            segments.append(_text_segment(unescape(message[start : match.start()])))
+        start = match.end()
+        kind, params = match.groups()
+        if not forwarded and kind not in ("reply", "forward", "json"):
+            continue
+        fields = {}
+        for field in (params or "").split(","):
+            key, _, value = field.partition("=")
+            fields[key] = unescape(value.replace("&#44;", ","))
+        segments.append({"type": kind, "data": fields})
+    if start < len(message):
+        segments.append(_text_segment(unescape(message[start:])))
+    return segments
+
+
+def _forward_payload(segment: dict) -> tuple[str, list, list] | None:
+    """NapCat can return the same chat history as a native forward or a QQ Ark card."""
+    kind = segment.get("type")
+    data = segment["data"]
+    if kind == "node":
+        return "", [segment], []
+    if kind == "forward":
+        resource = data.get("id")
+        nodes = data.get("content") or data.get("messages")
+        previews = []
+    elif kind == "json":
+        card = data.get("data", data)
+        if isinstance(card, str):
+            try:
+                card = json.loads(card)
+            except (ValueError, RecursionError):
+                return None
+        if not isinstance(card, dict) or card.get("app") != "com.tencent.multimsg":
+            return None
+        meta = card.get("meta")
+        detail = meta.get("detail") if isinstance(meta, dict) else None
+        if not isinstance(detail, dict):
+            return "", [], []
+        resource = detail.get("resid") or detail.get("resId")
+        nodes = []
+        previews = detail.get("news")
+    else:
+        return None
+    resource_id = str(resource).strip() if isinstance(resource, (str, int)) else ""
+    return (
+        resource_id,
+        nodes if isinstance(nodes, list) else [],
+        previews if isinstance(previews, list) else [],
+    )
+
+
 def _extract_text_from_segments(segments: list[dict]) -> str:
     parts = []
     for seg in segments:
-        if seg.get("type") == "text":
-            parts.append(seg.get("data", {}).get("text", ""))
+        if seg.get("type") == "text" and isinstance(seg.get("data", {}).get("text"), str):
+            parts.append(seg["data"]["text"])
     return "".join(parts)
 
 def _build_onebot_text(raw_message: str, segments: list[dict]) -> str:
@@ -215,12 +284,8 @@ def _build_onebot_text(raw_message: str, segments: list[dict]) -> str:
             return "[语音]"
         if seg_type == "video":
             return "[视频]"
-        # 合并转发消息
-        if seg_type == "forward":
-            return _parse_forward_message(seg)
-        # 兼容旧版：node 消息段（单条转发消息）
-        if seg_type == "node":
-            return _parse_node_message(seg)
+        if seg_type in ("forward", "node"):
+            return "[合并转发消息]"
     return "[非文本消息]"
 
 def _extract_at_qq(segments: list[dict], bot_self_id: str) -> Optional[str]:
@@ -457,6 +522,140 @@ class _OneBotWSServer:
         if self._server:
             self._server.close()
             await self._server.wait_closed()
+
+
+class _ForwardReader:
+    """Read one message's forwards, keeping their contents out of chat/command routing."""
+
+    # Combined limits for all recursively expanded records in this message.
+    MAX_DEPTH = 4
+    MAX_RESOURCES = 16
+    MAX_MEDIA = 8
+
+    def __init__(self, client: _OneBotWSClient | None):
+        self.client = client
+        self.seen: set[str] = set()
+        self.media: dict[str, str] = {}
+        self.remaining_nodes = 300
+
+    async def render(self, resource: str, nodes: list, previews: list, depth: int = 0) -> str:
+        if depth >= self.MAX_DEPTH or not self.remaining_nodes:
+            return "[合并转发消息（已截断）]"
+        if resource:
+            if resource in self.seen:
+                return "[重复的合并转发消息]"
+            if len(self.seen) >= self.MAX_RESOURCES:
+                return "[合并转发消息（已截断）]"
+            self.seen.add(resource)
+        if not nodes:
+            if not resource or not self.client:
+                return "[合并转发消息（无法获取）]"
+            try:
+                result = await self.client.get_forward_msg(resource)
+            except Exception as exc:
+                logger.warning("[qq] get_forward_msg failed: %s", type(exc).__name__)
+                return "[合并转发消息（获取失败）]"
+            if not isinstance(result, dict) or result.get("status") != "ok" and result.get("retcode") != 0:
+                logger.warning("[qq] get_forward_msg returned an error")
+                return "[合并转发消息（获取失败）]"
+            data = result.get("data")
+            nodes = data.get("messages") if isinstance(data, dict) else data
+        if not isinstance(nodes, list) or not nodes:
+            return "[合并转发消息（空内容）]"
+
+        lines = ["[合并转发消息]"]
+        for position, node in enumerate(nodes):
+            if not self.remaining_nodes:
+                lines.append("[后续消息已截断]")
+                break
+            self.remaining_nodes -= 1
+            if not isinstance(node, dict):
+                continue
+            if node.get("type") == "node":
+                node = node.get("data")
+                if not isinstance(node, dict):
+                    continue
+            sender = node.get("sender")
+            nickname = sender.get("nickname") if isinstance(sender, dict) else None
+            name = nickname or node.get("name") or node.get("nickname") or "未知用户"
+            body = node.get("message") or node.get("content") or node.get("raw_message")
+            if not body and "type" in node:
+                body = [node]
+            preview = previews[position] if position < len(previews) else None
+            content = await self._node_text(_message_segments(body, forwarded=True), depth, preview)
+            lines.append(f"[{name}]: {content}")
+        return "\n".join(lines)
+
+    async def _node_text(self, segments: list[dict], depth: int, preview) -> str:
+        # NapCat's fallback for Ark histories can report a video or voice clip as
+        # one image with an invalid photo URL. QQ's own preview retains its type.
+        if len(segments) == 1 and segments[0].get("type") == "image" and isinstance(preview, dict):
+            label = re.search(r"(?:^|[:：]\s*)\[(视频|语音)\]\s*$", str(preview.get("text", "")))
+            if label:
+                return f"[{label[1]}]（OneBot 未提供有效的{label[1]}地址）"
+        parts = []
+        labels = {"record": "[语音]", "file": "[文件]", "face": "[表情]", "at": "[@]"}
+        for segment in segments:
+            kind, data = segment.get("type"), segment["data"]
+            nested = _forward_payload(segment)
+            if nested is not None:
+                parts.append(await self.render(*nested, depth=depth + 1))
+            elif kind == "text" and isinstance(data.get("text"), str):
+                parts.append(data["text"])
+            elif kind in ("image", "video"):
+                parts.append(self._media_label(kind, data))
+            elif isinstance(kind, str) and kind in labels:
+                parts.append(labels[kind])
+        return "".join(parts).strip() or "[非文本消息]"
+
+    def _media_label(self, kind: str, data: dict) -> str:
+        # Never hand a forwarded local path or file ID to the adapter's direct file reader.
+        label = "视频" if kind == "video" else "图片"
+        url = data.get("url") or data.get("file")
+        if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+            return f"[{label}]"
+        if url in self.media:
+            return f"[{label}]"
+        if len(self.media) >= self.MAX_MEDIA:
+            return f"[{label}（已省略）]"
+        size = str(data.get("file_size", ""))
+        limit = (100 if kind == "video" else 10) * 1024 * 1024
+        if size.isdecimal() and (len(size) > 10 or int(size) > limit):
+            return f"[{label}（过大）]"
+        if kind == "video":
+            self.media[url] = ".mp4"
+        else:
+            ext = os.path.splitext(str(data.get("file") or url).partition("?")[0])[1].lower()
+            self.media[url] = ext if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp") else ".jpg"
+        return f"[{label}]"
+
+    @staticmethod
+    async def _cache_video(url: str) -> str:
+        from gateway.platforms.base import _cache_media_from_url, cache_video_from_bytes
+
+        def save_mp4(content, ext):
+            if len(content) > 100 * 1024 * 1024 or content[4:8] != b"ftyp":
+                raise ValueError("Invalid or oversized forwarded video")
+            return cache_video_from_bytes(content, ext=ext)
+
+        return await _cache_media_from_url(
+            url, ".mp4", 0, media_type="video", accept="video/*", cache_fn=save_mp4, log_label="QQ video"
+        )
+
+    async def download_media(self) -> list[str]:
+        async def download(url, ext):
+            try:
+                # The gateway checks the URL, each redirect and the inbound body limit.
+                async with asyncio.timeout(60 if ext == ".mp4" else 15):
+                    if ext == ".mp4":
+                        return await self._cache_video(url)
+                    return await cache_image_from_url(url, ext=ext, retries=0)
+            except Exception as exc:
+                logger.warning("[qq] Forward media unavailable: %s", type(exc).__name__)
+                return None
+
+        paths = await asyncio.gather(*(download(url, ext) for url, ext in self.media.items()))
+        return [path for path in paths if path]
 
 
 # ── Main adapter ────────────────────────────────────────────────────────────
@@ -956,9 +1155,7 @@ class QQAdapter(BasePlatformAdapter):
         message = data.get("message")
         message_segments = []
         if isinstance(message, list):
-            message_segments = [
-                s for s in message if isinstance(s, dict) and isinstance(s.get("data"), dict)
-            ]
+            message_segments = _message_segments(message)
         elif isinstance(message, str) and not raw_message:
             raw_message = message
 
@@ -1032,19 +1229,15 @@ class QQAdapter(BasePlatformAdapter):
             thread_id=group_id if message_type == "group" else None,
         )
 
-        # 1. 提取基础文本
-        text = _build_onebot_text(raw_message, message_segments)
-
-        # 1.5. 如果是合并转发消息，异步获取实际内容
-        forward_content = await self._try_fetch_forward_content(message_segments, client=client)
-        if forward_content:
-            text = forward_content
-
-        # 2. 解析主消息的媒体附件
-        media_urls, media_types = await self._parse_media_segments(message_segments, group_id=group_id if message_type == "group" else "", client=client)
-
-        # 3. 解析回复的消息体（包含回复消息体的附件下载）
-        reply_to_id, reply_to_text, rep_urls, rep_types = await self._parse_reply_message(message_segments, group_id=group_id if message_type == "group" else "", client=client)
+        # Resolve chat history only after the original sender, trigger and command checks.
+        if not message_segments and "[CQ:" in raw_message:
+            message_segments = _message_segments(raw_message)
+        text, media_urls, media_types = await self._parse_content(
+            raw_message, message_segments, group_id, client
+        )
+        reply_to_id, reply_to_text, rep_urls, rep_types = await self._parse_reply_message(
+            message_segments, group_id, client
+        )
         if reply_to_id:
             media_urls.extend(rep_urls)
             media_types.extend(rep_types)
@@ -1067,6 +1260,7 @@ class QQAdapter(BasePlatformAdapter):
             if any(t.startswith(("application/", "text/")) for t in media_types): msg_type = MessageType.DOCUMENT
             elif any(t.startswith("audio/") for t in media_types): msg_type = MessageType.AUDIO
             elif any(t.startswith("image/") for t in media_types): msg_type = MessageType.PHOTO
+            elif any(t.startswith("video/") for t in media_types): msg_type = MessageType.VIDEO
 
         # 7. 记录发送上下文并分发事件
         self._delivery_info.set(chat_id, {
@@ -1220,94 +1414,62 @@ class QQAdapter(BasePlatformAdapter):
                 
         return media_urls, media_types
 
-    async def _parse_reply_message(self, message_segments: list[dict], group_id: str = "", client: Optional["_OneBotWSClient"] = None) -> tuple[Optional[str], Optional[str], list[str], list[str]]:
-        """解析回复的消息体，返回 (回复ID, 回复文本, 回复包含的媒体路径, 回复包含的媒体类型)"""
-        reply_seg = next((s for s in message_segments if s.get("type") == "reply"), None)
-        replied_msg_id = str(reply_seg.get("data", {}).get("id", "")) if reply_seg else ""
-        
-        if not replied_msg_id:
+    async def _parse_content(
+        self, raw: str, segments: list[dict], group_id: str, client: _OneBotWSClient | None
+    ) -> tuple[str, list[str], list[str]]:
+        """Parse direct and quoted messages identically without changing the original event."""
+        reader = _ForwardReader(client or self._ws_client)
+        expanded = []
+        for segment in segments:
+            payload = _forward_payload(segment)
+            if payload is None:
+                expanded.append(segment)
+            else:
+                history = await reader.render(*payload)
+                expanded.append(_text_segment(f"\n{history}\n"))
+
+        text = _build_onebot_text(raw, expanded)
+        urls, types = await self._parse_media_segments(segments, group_id=group_id, client=client)
+        if reader.media:
+            paths = await reader.download_media()
+            if len(paths) < len(reader.media):
+                text += f"\n[转发中有 {len(reader.media) - len(paths)} 个媒体附件读取失败]"
+            for path in paths:
+                urls.append(path)
+                types.append(mimetypes.guess_type(path)[0] or "image/jpeg")
+        return text, urls, types
+
+    async def _parse_reply_message(
+        self, message_segments: list[dict], group_id: str = "", client: _OneBotWSClient | None = None
+    ) -> tuple[str | None, str | None, list[str], list[str]]:
+        """Resolve the original message on the connection that received the reply."""
+        reply = next((s for s in message_segments if s.get("type") == "reply"), None)
+        if not reply:
             return None, None, [], []
-
-        reply_to_text = None
-        media_urls = []
-        media_types = []
-
+        message_id = str(reply["data"].get("id", ""))
+        if not re.fullmatch(r"-?\d+", message_id):
+            return None, None, [], []
+        unavailable = (message_id, None, [], [])
+        ws_client = client or self._ws_client
+        if not ws_client:
+            return unavailable
         try:
-            ws_client = client or self._ws_client
-            if not ws_client:
-                return replied_msg_id, None, [], []
-            replied = await ws_client.get_msg(replied_msg_id)
-            if replied.get("status") == "ok":
-                orig = replied.get("data", {})
-                orig_segments = orig.get("message", [])
-                
-                if isinstance(orig_segments, list):
-                    reply_to_text = _build_onebot_text(orig.get("raw_message", ""), orig_segments)
-                    # 复用刚才分离出去的 _parse_media_segments，大幅消减代码冗余！
-                    media_urls, media_types = await self._parse_media_segments(orig_segments, group_id=group_id, client=client)
-                    
-                    # 如果回复的消息是合并转发，尝试获取实际内容
-                    orig_forward = await self._try_fetch_forward_content(orig_segments, client=client)
-                    if orig_forward:
-                        reply_to_text = orig_forward
-        except Exception as e:
-            logger.debug("[qq] Failed to fetch replied message %s: %s", replied_msg_id, e)
-
-        return replied_msg_id, reply_to_text, media_urls, media_types
-
-    async def _try_fetch_forward_content(self, message_segments: list[dict], client: Optional["_OneBotWSClient"] = None) -> Optional[str]:
-        """尝试获取合并转发消息的实际内容。
-        
-        如果消息包含合并转发消息(forward)，调用 get_forward_msg API 获取内容。
-        返回解析后的文本，如果不是转发消息则返回 None。
-        """
-        forward_seg = next((s for s in message_segments if s.get("type") == "forward"), None)
-        if not forward_seg:
-            return None
-        
-        forward_id = forward_seg.get("data", {}).get("id", "")
-        if not forward_id:
-            return "[合并转发消息(无ID)]"
-        
-        try:
-            ws_client = client or self._ws_client
-            logger.debug("[qq] _try_fetch_forward_content forward_id=%s ws_client=%s", forward_id, ws_client is not None)
-            if not ws_client:
-                return f"[合并转发消息: {forward_id}]"
-            
-            result = await ws_client.get_forward_msg(forward_id)
-            logger.debug("[qq] get_forward_msg result for %s: status=%s", forward_id, result.get("status"))
-            if result.get("status") != "ok":
-                return f"[合并转发消息: {forward_id}(获取失败)]"
-            
-            data = result.get("data", {})
-            messages = data.get("messages", [])
-            
-            if not messages:
-                return "[合并转发消息(空内容)]"
-            
-            # 解析转发消息内容
-            parsed_messages = []
-            for msg in messages:
-                sender_name = msg.get("sender", {}).get("nickname", "未知用户")
-                
-                # 获取消息内容
-                msg_segments = msg.get("message", [])
-                if isinstance(msg_segments, list):
-                    msg_text = _build_onebot_text(msg.get("raw_message", ""), msg_segments)
-                else:
-                    msg_text = str(msg_segments)
-                
-                if msg_text.strip():
-                    parsed_messages.append(f"[{sender_name}]: {msg_text}")
-            
-            if parsed_messages:
-                return "[合并转发消息]\n" + "\n".join(parsed_messages)
-            return "[合并转发消息(无文本内容)]"
-            
-        except Exception as e:
-            logger.debug("[qq] Failed to fetch forward message %s: %s", forward_id, e)
-            return f"[合并转发消息: {forward_id}(获取异常)]"
+            result = await ws_client.get_msg(message_id)
+            original = result.get("data")
+            if result.get("status") != "ok" or not isinstance(original, dict):
+                return unavailable
+            origin_group = original.get("group_id")
+            if group_id and original.get("message_type") == "private":
+                return unavailable
+            if origin_group and str(origin_group) != group_id:
+                return unavailable
+            raw = original.get("raw_message") or ""
+            segments = _message_segments(original.get("message") or raw)
+            text, urls, types = await self._parse_content(raw, segments, group_id, ws_client)
+            return message_id, text, urls, types
+        except Exception as exc:
+            logger.warning("[qq] Reply lookup failed: %s", type(exc).__name__)
+            return unavailable
 
     def _inject_file_content(self, text: str, media_urls: list[str], media_types: list[str]) -> str:
         """读取文本类附件内容并拼接到正文中"""
@@ -1860,69 +2022,3 @@ class QQAdapter(BasePlatformAdapter):
                 logger.debug("[qq] Resolved group %s → %s", group_id, name)
         except Exception as e:
             logger.debug("[qq] Failed to resolve group %s: %s", group_id, e)
-
-
-def _parse_forward_message(seg: dict) -> str:
-    """Parse merged/forward message (合并转发消息).
-    
-    OneBot v11 forward message format:
-    {
-        "type": "forward",
-        "data": {
-            "id": "forward message id"
-        }
-    }
-    """
-    data = seg.get("data", {})
-    forward_id = data.get("id", "")
-    
-    if forward_id:
-        return f"[合并转发消息: {forward_id}]"
-    return "[合并转发消息]"
-
-
-def _parse_node_message(seg: dict) -> str:
-    """Parse single node message (单条转发消息).
-    
-    OneBot v11 node message format:
-    {
-        "type": "node",
-        "data": {
-            "id": "message id"  # or
-            "name": "sender name",
-            "uin": "123456",
-            "content": [...]  # message segments
-        }
-    }
-    """
-    data = seg.get("data", {})
-    
-    # Check if it's a nested content node
-    if "content" in data:
-        content = data.get("content", [])
-        sender_name = data.get("name", "")
-        
-        # Extract text from nested content
-        texts = []
-        for item in content:
-            if isinstance(item, dict):
-                if item.get("type") == "text":
-                    texts.append(item.get("data", {}).get("text", ""))
-                elif item.get("type") == "image":
-                    texts.append("[图片]")
-                elif item.get("type") == "at":
-                    qq = item.get("data", {}).get("qq", "")
-                    texts.append(f"[@{qq}]")
-        
-        text_content = " ".join(texts) if texts else "[空内容]"
-        
-        if sender_name:
-            return f"[转发消息 - {sender_name}]: {text_content}"
-        return f"[转发消息]: {text_content}"
-    
-    # Simple ID-based node
-    node_id = data.get("id", "")
-    if node_id:
-        return f"[转发消息: {node_id}]"
-    
-    return "[转发消息]"
