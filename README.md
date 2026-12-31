@@ -20,6 +20,7 @@ QQ 客户端 ←→ OneBot 实现 (NapCat/go-cqhttp)
 - 私聊 / 群聊消息收发
 - @提及检测
 - 关键词触发（`mention_patterns`，群聊中匹配关键词即回复，类似 Telegram）
+- 群语音唤醒（可选，支持 QQ 原生识别和并行的外部语音转写）
 - 图片、语音、文件收发
 - 回复消息
 - emoji 表情回应（群聊）和戳一戳（私聊）
@@ -31,6 +32,8 @@ QQ 客户端 ←→ OneBot 实现 (NapCat/go-cqhttp)
 - 用户黑名单拦截（支持配置 `blacklist_file`，从文件动态读取并支持热加载，无需重启）
 
 ## 安装
+
+要使用本地修改的语音唤醒功能，请按下方的[手动安装](#手动安装)步骤安装当前源码。已安装同版多连接适配器时，可备份后只更新插件目录中与 `adapter.py` 同级的 `qqonebot.py` 并重启网关。以下命令安装远程仓库的版本。
 
 ```bash
 hermes plugins install Xyanxhu/hermes_qq_onebot --enable
@@ -67,6 +70,62 @@ platforms:
       #   - "帮我"
 ```
 
+## 群语音唤醒
+
+把下面的配置合并到已有的 `platforms.qqonebot.extra` 下，与 `mention_patterns` 或 `connections` 同级。多账号共用这些设置，各自通过收到消息的连接识别和回复。修改配置或网关环境变量后重启网关。
+
+```yaml
+# 复用已有的用户白名单。已有 QQ_ONEBOT_ALLOWED_USERS 时无需重复填写。
+# allowed_qq_ids: "用英文逗号分隔的用户 QQ 号"
+# 所有群统一生效。白名单为空、发件人不在名单中或被拉黑时，两路都不识别。
+
+# 群语音唤醒总开关。省略时默认关闭，设为 true 即可使用 QQ 原生识别。
+voice_wake_enabled: true
+
+# QQ 原生识别的超时秒数，默认 10。两路超时都必须大于 0 且小于 60。
+voice_wake_timeout: 10
+
+# 是否按无声调拼音匹配语音别名。默认 false，沿用原有的全文字面匹配。
+# true 时只在句首、停顿标点后或这些位置的“你好、喂、嗨、嘿”之后匹配称呼。
+# 例：“你好，艾米斯”能唤醒，“我想聊聊恋爱迷思”不会因“爱迷思”而唤醒。
+voice_wake_pinyin: true
+
+# 只填语音称呼，不写正则。每种读音填一个代表词即可，也可写成 YAML 列表。
+# 爱弥斯（ai mi si）覆盖艾米斯、艾蜜斯等。爱丽丝（ai li si）覆盖艾莉丝、艾丽斯等。
+# 如果常聊到爱丽丝这个角色，可以删掉第二个别名，避免把句首提及当成呼唤。
+# 支持顿号、中英文逗号和分号、竖线、换行。忽略空项、重复项、空格和常见标点。
+voice_wake_aliases: "爱弥斯、爱丽丝"
+
+voice_stt:
+  external:
+    # 外部 API 默认关闭。false 时只用 QQ 原生识别，不取转码音频，也不上传。
+    # true 时两路同时开始，先命中唤醒词的结果生效，同一账号对同一条消息只回复一次。
+    # 开启前请确认允许把白名单用户的群语音交给该服务。未命中唤醒词的语音也可能上传并计费。
+    enabled: false
+
+    # 目前仅支持 OpenAI 兼容的音频转写接口。
+    provider: openai_compatible
+
+    # 填写可信服务的 HTTPS 根地址，例如 https://speech.example.com/v1。
+    # 适配器自动追加 /audio/transcriptions，不跟随重定向。
+    base_url: ""
+
+    # 只填环境变量名。请在运行 Hermes 网关的环境中设置对应密钥，不要把密钥写进 YAML。
+    api_key_env: QQ_VOICE_STT_API_KEY
+
+    # 填写服务商提供的语音转文字模型名。
+    model: ""
+
+    # 外部识别的总超时秒数，包含 OneBot 转码和 API 请求，默认 15。
+    timeout: 15
+```
+
+两路识别共用同一套唤醒词。原有的 `mention_patterns` 仍按正则匹配，语音别名不会触发文字消息。拼音只用于判断是否唤醒，发给 Hermes 的仍是识别原文。单文件升级时，请在 Hermes 的 Python 环境中安装 `pypinyin==0.55.0`。缺少这个依赖时会记录警告，语音别名只匹配原字。
+
+只有未被 @ 或文字唤醒、且配置了唤醒词或别名的群语音才进入识别。原生通道调用 `fetch_ptt_text`。外部通道需要 `httpx>=0.27,<1` 和支持 `get_record` 转 MP3 并返回 `data.base64` 的 OneBot（如 NapCat 4.18.6）。只使用接收连接返回的音频，限制为 4 MiB，不读取消息里的本地路径或下载链接。
+
+外部服务缺少配置或密钥时不上传。两路独立运行，任一路失败或未命中都不影响另一路。首次命中后取消仍在等待的任务，已发出的请求可能仍会计费。两路都未命中时保持静默。命中后保留原始转写文字，语音不能执行 `/approve` 等网关命令。私聊、手打命令、@ 和文字唤醒仍走原有流程。
+
 ## 环境变量（可选）
 
 ```bash
@@ -95,24 +154,24 @@ hermes-qq-onebot/
 └── ...
 ```
 
-## 手动安装（不推荐）
+## 手动安装
 
-如果无法使用 `hermes plugins install`，可以手动安装：
+使用默认的 Hermes 目录时，在本仓库根目录执行以下命令。自定义配置目录时请替换插件目标路径。
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/Xyanxhu/hermes_qq_onebot.git
-cd hermes-qq-onebot
+# 1. 在包含本版 qqonebot.py 的仓库根目录执行，使用 Hermes 的 Python 环境
+source ~/.hermes/hermes-agent/venv/bin/activate
 
 # 2. 复制到 hermes plugins 目录
 mkdir -p ~/.hermes/plugins/qqonebot
 cp qqonebot.py plugin.yaml __init__.py adapter.py ~/.hermes/plugins/qqonebot/
 
-# 3. 启用插件
-hermes plugins enable qqonebot
+# 3. 安装依赖。仅开启外部语音识别时需要 httpx
+uv pip install --python "$(command -v python)" websockets pypinyin==0.55.0
+# uv pip install --python "$(command -v python)" 'httpx>=0.27,<1'
 
-# 4. 安装依赖
-pip install websockets
+# 4. 启用插件
+hermes plugins enable qqonebot
 
 # 5. 重启 gateway
 hermes gateway restart

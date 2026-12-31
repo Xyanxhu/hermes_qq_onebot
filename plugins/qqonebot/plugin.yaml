@@ -6,5 +6,7 @@ description: >
   Connects to QQ via OneBot v11 WebSocket protocol and relays messages
   between QQ and the Hermes agent.
 author: iqach
+python_dependencies:
+  - "pypinyin==0.55.0"
 requires_env:
   - QQ_ONEBOT_WS_URL

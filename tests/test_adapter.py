@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import adapter
+import install
 import qqonebot as qq
 from gateway.platform_registry import PlatformEntry, platform_registry
 
@@ -36,6 +37,31 @@ def group_event(message, *, sender=2, bot=1, mid=5):
 
 
 class Registration(unittest.IsolatedAsyncioTestCase):
+    def test_installer_adds_only_missing_pinyin_to_the_active_interpreter(self):
+        with (
+            patch.object(
+                install, "find_spec", side_effect=lambda name: object() if name == "websockets" else None
+            ),
+            patch.object(install.subprocess, "run") as run,
+            patch.object(install, "info"),
+            patch.object(install, "ok"),
+        ):
+            self.assertTrue(install.install_deps())
+            run.assert_called_once_with(
+                ["uv", "pip", "install", "--python", install.sys.executable, "pypinyin==0.55.0"], check=True
+            )
+
+    def test_installer_places_adapter_beside_plugin_entry_point(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(install, "PLUGINS_DIR", Path(directory)),
+            patch.object(install, "ok"),
+        ):
+            self.assertTrue(install.install_plugin())
+            plugin = Path(directory) / "qqonebot"
+            self.assertTrue((plugin / "adapter.py").is_file())
+            self.assertEqual((plugin / "qqonebot.py").read_bytes(), Path(qq.__file__).read_bytes())
+
     async def test_hermes_target_and_media_registration(self):
         from gateway.outbound import send
         from gateway.outbound.targets import resolve_send_target

@@ -11,11 +11,13 @@ Architecture:
 
 Requires:
     pip install websockets
+    Optional external voice recognition: httpx>=0.27,<1
+    Optional spoken name matching: pypinyin==0.55.0
     A running OneBot-compatible QQ implementation with WebSocket enabled
 
 Configuration in config.yaml:
     platforms:
-      qq:
+      qqonebot:
         enabled: true
         extra:
           # 正向模式（Hermes 连 LLBot）
@@ -41,6 +43,7 @@ Environment variables:
 """
 
 import asyncio
+import base64
 import json
 import logging
 import mimetypes
@@ -50,10 +53,12 @@ import re
 import time
 import subprocess
 import tempfile
+import unicodedata
 import urllib.request
 import urllib.error
 import urllib.parse
 from collections import OrderedDict
+from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import Any, Optional
 
@@ -99,6 +104,9 @@ def check_qq_requirements() -> bool:
 # 全局常量
 MAX_MESSAGE_LENGTH = 4500
 LIKE_EMOJI_IDS = [76]  # ✨
+_MAX_VOICE_BYTES = 4 * 1024 * 1024
+_MAX_VOICE_BASE64 = 4 * ((_MAX_VOICE_BYTES + 2) // 3)
+_MAX_STT_RESPONSE = 64 * 1024
 
 # ── 简单的 LRU 缓存（用于防内存泄漏） ────────────────────────────────────────
 
@@ -257,6 +265,186 @@ def _forward_payload(segment: dict) -> tuple[str, list, list] | None:
     )
 
 
+_VOICE_PAUSES = re.compile(r"[，。！？、,.!?;；:：·\r\n]+")
+
+
+def _voice_key(text: str) -> str:
+    """Ignore ASR word breaks and punctuation only when matching spoken names."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(_VOICE_PAUSES.sub("", normalized).split())
+
+
+def _voice_aliases(value: object) -> tuple[str, ...]:
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, list):
+        return ()
+    return tuple(
+        dict.fromkeys(
+            key
+            for item in items
+            if isinstance(item, str)
+            for part in re.split(r"[、,，;；|\r\n]+", item)
+            if (key := _voice_key(part))
+        )
+    )
+
+
+class _SpokenNames:
+    """Compare entire syllables at the start of a phrase, with an optional greeting."""
+
+    def __init__(self, aliases: tuple[str, ...]):
+        try:
+            from pypinyin import lazy_pinyin
+        except ImportError:
+            logger.warning("[qq] 拼音唤醒需要安装 pypinyin，当前仅按语音别名原字匹配")
+            self._encode = tuple
+        else:
+            self._encode = lazy_pinyin
+
+        self._names: dict[int, set[tuple[str, ...]]] = {}
+        for alias in aliases:
+            self._names.setdefault(len(alias), set()).add(tuple(self._encode(alias)))
+
+    def matches(self, text: str) -> bool:
+        # Keep phrase starts but tolerate ASR punctuation within a name, e.g. 艾，米 斯.
+        phrases = [key for part in _VOICE_PAUSES.split(text) if (key := _voice_key(part))]
+        spoken = "".join(phrases)
+        offset = 0
+        for phrase in phrases:
+            for greeting in ("", "你好", "喂", "嗨", "嘿"):
+                if not phrase.startswith(greeting):
+                    continue
+                start = offset + len(greeting)
+                for length, names in self._names.items():
+                    candidate = spoken[start : start + length]
+                    if len(candidate) == length and tuple(self._encode(candidate)) in names:
+                        return True
+            offset += len(phrase)
+        return False
+
+
+def _voice_timeout(value: object, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return seconds if 0 < seconds < 60 else default
+
+
+def _voice_record(segments: list, raw: str) -> dict | None:
+    if not segments and isinstance(raw, str) and "[CQ:record" in raw:
+        segments = _message_segments(raw, forwarded=True)
+    return next((seg["data"] for seg in segments if seg.get("type") == "record"), None)
+
+
+def _voice_result(result: object) -> dict:
+    if not isinstance(result, dict) or result.get("status") != "ok" or result.get("retcode") != 0:
+        return {}
+    data = result.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+async def _voice_audio(client, record: dict) -> bytes:
+    # NapCat 4.18.6 indexes incoming voice clips by file name on this connection.
+    # Never dereference a path, URL or inline audio supplied by the sender.
+    file = record.get("file") or record.get("file_id")
+    if not isinstance(file, str) or len(file) > 255:
+        return b""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", file):
+        return b""
+    size = str(record.get("file_size") or "")
+    if size and (len(size) > 10 or not size.isdecimal() or int(size) > _MAX_VOICE_BYTES):
+        return b""
+    result = await client.call("get_record", {"file": file, "out_format": "mp3"})
+    # file_size describes the original recording. Bound the converted MP3 separately.
+    encoded = _voice_result(result).get("base64")
+    if not isinstance(encoded, str) or not encoded or len(encoded) > _MAX_VOICE_BASE64:
+        return b""
+    audio = base64.b64decode(encoded, validate=True)
+    if not 10 <= len(audio) <= _MAX_VOICE_BYTES:
+        return b""
+    if not (audio.startswith(b"ID3") or (audio[0] == 0xFF and audio[1] & 0xE0 == 0xE0)):
+        return b""
+    return audio
+
+
+@dataclass(frozen=True)
+class _ExternalVoiceSTT:
+    url: str
+    model: str
+    api_key_env: str
+    timeout: float
+
+    @classmethod
+    def from_config(cls, stt: object) -> Optional["_ExternalVoiceSTT"]:
+        config = stt.get("external") if isinstance(stt, dict) else None
+        if not isinstance(config, dict) or config.get("enabled") is not True:
+            return None
+
+        def setting(name: str) -> str:
+            value = config.get(name)
+            return value.strip() if isinstance(value, str) else ""
+
+        base = setting("base_url").rstrip("/")
+        model = setting("model")
+        env = setting("api_key_env")
+        try:
+            url = urllib.parse.urlsplit(base)
+            if (
+                config.get("provider", "openai_compatible") == "openai_compatible"
+                and url.scheme == "https"
+                and url.hostname
+                and url.port != 0
+                and url.username is None
+                and not re.search(r"[\s\\?#]", base)
+                and model
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env)
+            ):
+                return cls(
+                    f"{base}/audio/transcriptions", model, env, _voice_timeout(config.get("timeout"), 15)
+                )
+        except ValueError:
+            pass
+        logger.warning("[qq] Invalid voice_stt.external configuration, external recognition disabled")
+        return None
+
+    async def transcribe(self, client, record: dict) -> str:
+        import httpx
+
+        key = os.getenv(self.api_key_env, "").strip()
+        if not key:
+            logger.debug("[qq] External voice API key unavailable")
+            return ""
+        # One deadline covers both conversion over OneBot and the HTTP exchange.
+        async with asyncio.timeout(self.timeout):
+            audio = await _voice_audio(client, record)
+            if not audio:
+                return ""
+            async with (
+                httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, trust_env=False) as http,
+                http.stream(
+                    "POST",
+                    self.url,
+                    headers={"Authorization": f"Bearer {key}", "Accept-Encoding": "identity"},
+                    data={"model": self.model, "response_format": "json"},
+                    files={"file": ("voice.mp3", audio, "audio/mpeg")},
+                ) as response,
+            ):
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    return ""
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > _MAX_STT_RESPONSE:
+                        return ""
+                    body.extend(chunk)
+            result = json.loads(body)
+            text = result.get("text") if isinstance(result, dict) else None
+            return text.strip() if isinstance(text, str) else ""
+
+
 def _extract_text_from_segments(segments: list[dict]) -> str:
     parts = []
     for seg in segments:
@@ -301,8 +489,9 @@ def _extract_at_qq(segments: list[dict], bot_self_id: str) -> Optional[str]:
 
 class _OneBotWSClient:
     """Send OneBot API calls over the same WebSocket connection."""
-    
-    def __init__(self, http_api_url: str = "", access_token: str = ""):
+
+    def __init__(self, http_api_url: str = "", access_token: str = "", *, max_size: int = 2**20):
+        self.max_size = max_size
         self._ws: Optional[ClientConnection] = None
         self._pending: dict[str, asyncio.Future] = {}
         self._echo_counter: int = 0
@@ -510,7 +699,7 @@ class _OneBotWSServer:
                     self._client_ws = None
                     self._ws_client.set_ws(None)
 
-        self._server = await websockets.serve(_handler, host, port)
+        self._server = await websockets.serve(_handler, host, port, max_size=self._ws_client.max_size)
         logger.info("[qq] Reverse WS server listening on ws://%s:%s", host, port)
 
     async def stop(self):
@@ -669,6 +858,17 @@ class QQAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("qqonebot"))
         extra = config.extra or {}
+        self._voice_wake_enabled = extra.get("voice_wake_enabled") is True
+        self._voice_aliases = _voice_aliases(extra.get("voice_wake_aliases"))
+        self._spoken_names = (
+            _SpokenNames(self._voice_aliases)
+            if self._voice_wake_enabled and self._voice_aliases and extra.get("voice_wake_pinyin") is True
+            else None
+        )
+        self._voice_timeout = _voice_timeout(extra.get("voice_wake_timeout"), 10.0)
+        self._external_stt = (
+            _ExternalVoiceSTT.from_config(extra.get("voice_stt")) if self._voice_wake_enabled else None
+        )
 
         # Parse connections: new multi-connection format or fallback to flat config
         raw_connections = extra.get("connections")
@@ -713,7 +913,9 @@ class QQAdapter(BasePlatformAdapter):
             conn_name = conn_cfg["name"]
             http_url = conn_cfg.get("http_api_url", "")
             token = conn_cfg.get("access_token", "")
-            client = _OneBotWSClient(http_api_url=http_url, access_token=token)
+            # A converted recording plus its JSON envelope can exceed the 1 MiB WS default.
+            max_size = _MAX_VOICE_BASE64 + 64 * 1024 if self._external_stt else 2**20
+            client = _OneBotWSClient(http_api_url=http_url, access_token=token, max_size=max_size)
             client._reverse_mode = conn_cfg.get("reverse_mode", False)
             self._ws_clients[conn_name] = client
             # Pre-register bot_self_id if configured
@@ -801,6 +1003,45 @@ class QQAdapter(BasePlatformAdapter):
             if pattern.search(text):
                 return True
         return False
+
+    def _voice_matches(self, text: str) -> bool:
+        if not text or text.lstrip().startswith("/"):
+            return False
+        if self._text_matches_keywords(text):
+            return True
+        spoken = _voice_key(text)
+        if spoken and self._text_matches_keywords(spoken):
+            return True
+        if self._spoken_names:
+            return self._spoken_names.matches(text)
+        return any(alias in spoken for alias in self._voice_aliases)
+
+    async def _native_voice_text(self, client, message_id: str) -> str:
+        async with asyncio.timeout(self._voice_timeout):
+            result = await client.call("fetch_ptt_text", {"message_id": message_id})
+        text = _voice_result(result).get("text")
+        return text.strip() if isinstance(text, str) else ""
+
+    async def _voice_wake_text(self, client, message_id: str, record: dict) -> str:
+        """Race enabled recognizers. Only the message handler can dispatch the winning text."""
+        tasks = [asyncio.create_task(self._native_voice_text(client, message_id))]
+        if self._external_stt:
+            tasks.append(asyncio.create_task(self._external_stt.transcribe(client, record)))
+        try:
+            for finished in asyncio.as_completed(tasks):
+                try:
+                    text = await finished
+                except Exception as exc:
+                    logger.debug("[qq] Voice recognition failed (%s)", type(exc).__name__)
+                    continue
+                if self._voice_matches(text):
+                    return text
+            return ""
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _is_user_allowed(self, user_id: str) -> bool:
         """Check whether a QQ user is in the allowlist. Empty list = allow all."""
@@ -922,6 +1163,7 @@ class QQAdapter(BasePlatformAdapter):
                     additional_headers=headers,
                     ping_interval=30,
                     ping_timeout=10,
+                    max_size=client.max_size,
                 ) as ws:
                     self._ws = ws
                     client.set_ws(ws)
@@ -1175,6 +1417,7 @@ class QQAdapter(BasePlatformAdapter):
         if self._is_user_blocked(user_id):
             return
 
+        voice_text = ""
         # @Mention detection in groups (early filter)
         if message_type == "group":
             has_at = _extract_at_qq(message_segments, check_self_id)
@@ -1185,10 +1428,27 @@ class QQAdapter(BasePlatformAdapter):
             text_before_at = _build_onebot_text(raw_message, message_segments)
             has_keyword = self._text_matches_keywords(text_before_at)
             if not has_at and not has_keyword:
-                await self._publish_group_share(
-                    message_segments or raw_message, group_id, user_id, message_id, incoming_client
-                )
-                return
+                if (
+                    self._voice_wake_enabled
+                    and (self._mention_patterns or self._voice_aliases)
+                    and self._allow_from
+                    and self._is_user_allowed(user_id)
+                    and event_self_id.isdecimal()
+                    and group_id.isdecimal()
+                    and re.fullmatch(r"-?[0-9]+", message_id)
+                    and incoming_client in self._ws_clients.values()
+                    and self._bot_clients.get(event_self_id, incoming_client) is incoming_client
+                ):
+                    record = _voice_record(
+                        message_segments, message if isinstance(message, str) and message else raw_message
+                    )
+                    if record is not None:
+                        voice_text = await self._voice_wake_text(incoming_client, message_id, record)
+                if not voice_text:
+                    await self._publish_group_share(
+                        message_segments or raw_message, group_id, user_id, message_id, incoming_client
+                    )
+                    return
 
         # Chats, commands and private messages still require the QQ allowlist.
         if not self._is_user_allowed(user_id):
@@ -1232,9 +1492,12 @@ class QQAdapter(BasePlatformAdapter):
         # Resolve chat history only after the original sender, trigger and command checks.
         if not message_segments and "[CQ:" in raw_message:
             message_segments = _message_segments(raw_message)
-        text, media_urls, media_types = await self._parse_content(
-            raw_message, message_segments, group_id, client
-        )
+        if voice_text:
+            text, media_urls, media_types = voice_text, [], []
+        else:
+            text, media_urls, media_types = await self._parse_content(
+                raw_message, message_segments, group_id, client
+            )
         reply_to_id, reply_to_text, rep_urls, rep_types = await self._parse_reply_message(
             message_segments, group_id, client
         )
@@ -1277,6 +1540,8 @@ class QQAdapter(BasePlatformAdapter):
             message_id=message_id or None, media_urls=media_urls, media_types=media_types,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
         )
+        if voice_text and hasattr(event, "allow_gateway_control"):
+            event.allow_gateway_control = False
 
         if message_id:
             try:

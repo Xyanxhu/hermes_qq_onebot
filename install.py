@@ -8,6 +8,7 @@ import os
 import sys
 import shutil
 import subprocess
+from importlib.util import find_spec
 from pathlib import Path
 
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")))
@@ -77,6 +78,8 @@ def install_plugin():
         info(f"Backed up existing plugin: {backup.name}")
     
     shutil.copytree(src, dst)
+    # The plugin's adapter.py imports qqonebot from its own directory.
+    shutil.copy2(SCRIPT_DIR / "qqonebot.py", dst / "qqonebot.py")
     ok(f"Installed plugin: {dst}")
     return True
 
@@ -84,8 +87,7 @@ def enable_plugin():
     """Enable the qqonebot plugin."""
     try:
         result = subprocess.run(
-            ["hermes", "plugins", "enable", "qqonebot"],
-            capture_output=True, text=True
+            ["hermes", "plugins", "enable", "qqonebot"], capture_output=True, text=True, check=False
         )
         if result.returncode == 0:
             ok("Plugin enabled")
@@ -101,20 +103,27 @@ def enable_plugin():
 
 def install_deps():
     """Install Python dependencies."""
-    try:
-        import websockets
-        ok("websockets already installed")
+    requirements = {"websockets": "websockets", "pypinyin": "pypinyin==0.55.0"}
+    missing = [spec for name, spec in requirements.items() if find_spec(name) is None]
+    if not missing:
+        ok("Python dependencies already installed")
         return True
-    except ImportError:
-        info("Installing websockets...")
-        try:
-            subprocess.run([sys.executable, "-m", "pip", "install", "websockets"], check=True)
-            ok("websockets installed")
-            return True
-        except subprocess.CalledProcessError:
-            fail("Failed to install websockets")
-            info("Run manually: pip install websockets")
-            return False
+    # Hermes environments created with uv may have no pip module.
+    installer = (
+        [sys.executable, "-m", "pip", "install"]
+        if find_spec("pip") is not None
+        else ["uv", "pip", "install", "--python", sys.executable]
+    )
+    info(f"Installing {' '.join(missing)}...")
+    try:
+        subprocess.run([*installer, *missing], check=True)
+        ok("Python dependencies installed")
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        fail("Failed to install Python dependencies")
+        info(f"Run manually: {' '.join([*installer, *missing])}")
+        return False
+
 
 def main():
     print(f"\n{BOLD}hermes-qq-onebot Installer (Plugin Mode){RESET}\n")
@@ -136,14 +145,14 @@ def main():
     if not install_plugin():
         return 1
     
-    # Enable plugin
-    info("Enabling plugin...")
-    enable_plugin()
-    
     # Install dependencies
     info("Checking dependencies...")
-    install_deps()
-    
+    if not install_deps():
+        return 1
+
+    info("Enabling plugin...")
+    enable_plugin()
+
     print()
     ok("Installation complete!")
     print()
@@ -171,7 +180,7 @@ def uninstall():
     # Disable plugin
     info("Disabling plugin...")
     try:
-        subprocess.run(["hermes", "plugins", "disable", "qqonebot"], capture_output=True)
+        subprocess.run(["hermes", "plugins", "disable", "qqonebot"], capture_output=True, check=False)
     except FileNotFoundError:
         pass
     
