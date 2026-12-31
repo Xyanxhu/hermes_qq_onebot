@@ -298,8 +298,10 @@ class _SpokenNames:
         except ImportError:
             logger.warning("[qq] 拼音唤醒需要安装 pypinyin，当前仅按语音别名原字匹配")
             self._encode = tuple
+            self.pinyin_enabled = False
         else:
             self._encode = lazy_pinyin
+            self.pinyin_enabled = True
 
         self._names: dict[int, set[tuple[str, ...]]] = {}
         for alias in aliases:
@@ -970,6 +972,14 @@ class QQAdapter(BasePlatformAdapter):
         self._approve_deny_whitelist: frozenset[str] = frozenset(
             p.strip() for p in str(raw_cmd_allow).split(",") if p.strip()
         )
+
+        if self._voice_wake_enabled:
+            logger.info(
+                "[qq] 群语音唤醒已启用，拼音匹配=%s，外部转写=%s，已配置白名单=%s",
+                self._spoken_names is not None and self._spoken_names.pinyin_enabled,
+                self._external_stt is not None,
+                bool(self._allow_from),
+            )
 
     def _compile_mention_patterns(self, extra: dict) -> list[re.Pattern]:
         """Compile regex wake-word patterns for group triggers."""

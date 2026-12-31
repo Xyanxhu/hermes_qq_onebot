@@ -33,7 +33,7 @@ QQ 客户端 ←→ OneBot 实现 (NapCat/go-cqhttp)
 
 ## 安装
 
-要使用本地修改的语音唤醒功能，请按下方的[手动安装](#手动安装)步骤安装当前源码。已安装同版多连接适配器时，可备份后只更新插件目录中与 `adapter.py` 同级的 `qqonebot.py` 并重启网关。以下命令安装远程仓库的版本。
+升级已有插件前请先备份插件目录和配置。需要热重载时，同步更新与 `__init__.py` 同级的 `adapter.py`、`qqonebot.py` 和 `plugin.yaml`，确保正在运行的 Hermes 环境中已安装 `pypinyin==0.55.0`。从本地源码安装请看[手动安装](#手动安装)。以下命令安装远程仓库的版本。
 
 ```bash
 hermes plugins install Xyanxhu/hermes_qq_onebot --enable
@@ -72,7 +72,7 @@ platforms:
 
 ## 群语音唤醒
 
-把下面的配置合并到已有的 `platforms.qqonebot.extra` 下，与 `mention_patterns` 或 `connections` 同级。多账号共用这些设置，各自通过收到消息的连接识别和回复。修改配置或网关环境变量后重启网关。
+把下面的配置合并到已有的 `platforms.qqonebot.extra` 下，与 `mention_patterns` 或 `connections` 同级。多账号共用这些设置，各自通过收到消息的连接识别和回复。支持平台热重载的 Hermes 可以在依赖就绪后单独重建 QQ 适配器，期间 QQ 会短暂重连。若旧进程无法加载新依赖，或当前版本不支持平台热重载，请等任务结束后重启网关。
 
 ```yaml
 # 复用已有的用户白名单。已有 QQ_ONEBOT_ALLOWED_USERS 时无需重复填写。
@@ -120,7 +120,7 @@ voice_stt:
     timeout: 15
 ```
 
-两路识别共用同一套唤醒词。原有的 `mention_patterns` 仍按正则匹配，语音别名不会触发文字消息。拼音只用于判断是否唤醒，发给 Hermes 的仍是识别原文。单文件升级时，请在 Hermes 的 Python 环境中安装 `pypinyin==0.55.0`。缺少这个依赖时会记录警告，语音别名只匹配原字。
+两路识别共用同一套唤醒词。原有的 `mention_patterns` 仍按正则匹配，语音别名不会触发文字消息。拼音只用于判断是否唤醒，发给 Hermes 的仍是识别原文。拼音匹配需要在 Hermes 的 Python 环境中安装 `pypinyin==0.55.0`。缺少这个依赖时会记录警告，语音别名只匹配原字。
 
 只有未被 @ 或文字唤醒、且配置了唤醒词或别名的群语音才进入识别。原生通道调用 `fetch_ptt_text`。外部通道需要 `httpx>=0.27,<1` 和支持 `get_record` 转 MP3 并返回 `data.base64` 的 OneBot（如 NapCat 4.18.6）。只使用接收连接返回的音频，限制为 4 MiB，不读取消息里的本地路径或下载链接。
 

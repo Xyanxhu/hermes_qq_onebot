@@ -28,9 +28,9 @@ def is_connected(config) -> bool:
 
 async def qqonebot_standalone_sender(pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
     """Standalone sender for qqonebot to deliver messages including native media attachments."""
-    try:
-        from hermes_qq_onebot.qqonebot import get_ws_client, _build_onebot_message
-    except ImportError:
+    if __package__:
+        from .qqonebot import get_ws_client, _build_onebot_message
+    else:
         from qqonebot import get_ws_client, _build_onebot_message
 
     client = get_ws_client()
@@ -97,7 +97,12 @@ def _qq_explicit(target_ref):
 def register(ctx):
     """Plugin entry point — called by the Hermes plugin system."""
     from gateway.platform_registry import PlatformEntry
-    from qqonebot import QQAdapter, check_qq_requirements
+
+    # Keep adapter and sender in the package Hermes replaces on reload.
+    if __package__:
+        from .qqonebot import QQAdapter, check_qq_requirements
+    else:
+        from qqonebot import QQAdapter, check_qq_requirements
 
     options = {}
     if hasattr(PlatformEntry, "parse_target_ref_fn"):

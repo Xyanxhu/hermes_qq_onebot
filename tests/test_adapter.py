@@ -1,6 +1,8 @@
 """Offline checks for the installed QQ OneBot adapter. Run from the repository root."""
 
 import asyncio
+import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -61,6 +63,36 @@ class Registration(unittest.IsolatedAsyncioTestCase):
             plugin = Path(directory) / "qqonebot"
             self.assertTrue((plugin / "adapter.py").is_file())
             self.assertEqual((plugin / "qqonebot.py").read_bytes(), Path(qq.__file__).read_bytes())
+
+    async def test_package_reload_uses_own_adapter_and_sender_despite_cached_top_level_module(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(install, "PLUGINS_DIR", Path(directory)),
+            patch.object(install, "ok"),
+            patch.object(platform_registry, "is_registered", return_value=True),
+        ):
+            self.assertTrue(install.install_plugin())
+            for root in (Path(qq.__file__).parent, Path(directory) / "qqonebot"):
+                with self.subTest(root=root), patch.dict(sys.modules), patch.object(sys, "path", sys.path[:]):
+                    # Hermes replaces the plugin package, but an old top-level qqonebot can stay cached.
+                    name = "_reloaded_qqonebot"
+                    spec = importlib.util.spec_from_file_location(name, root / "__init__.py")
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = module
+                    spec.loader.exec_module(module)
+                    ctx = Mock()
+                    module.register(ctx)
+                    opts = ctx.register_platform.call_args.kwargs
+                    bot = opts["adapter_factory"](qq.PlatformConfig(enabled=True, extra={}))
+                    self.assertEqual(type(bot).__module__, f"{name}.qqonebot")
+                    self.assertIsNot(type(bot), qq.QQAdapter)
+                    ws = bot._ws_client
+                    ws.send_group_msg = AsyncMock(return_value={"status": "ok", "data": {"message_id": 7}})
+                    loaded = sys.modules[type(bot).__module__]
+                    with patch.dict(loaded._global_ws_clients, {"1": ws}):
+                        result = await opts["standalone_sender_fn"](None, "qq_group_3", "hello")
+                    self.assertTrue(result["success"])
+                    ws.send_group_msg.assert_awaited_once_with("3", [qq._text_segment("hello")])
 
     async def test_hermes_target_and_media_registration(self):
         from gateway.outbound import send
