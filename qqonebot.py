@@ -60,6 +60,7 @@ import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass
 from importlib.util import find_spec
+from itertools import accumulate
 from typing import Any, Optional
 
 import websockets
@@ -292,7 +293,7 @@ def _voice_aliases(value: object) -> tuple[str, ...]:
 class _SpokenNames:
     """Compare entire syllables at the start of a phrase, with an optional greeting."""
 
-    def __init__(self, aliases: tuple[str, ...]):
+    def __init__(self, aliases: tuple[str, ...], *, fuzzy: bool = False):
         try:
             from pypinyin import lazy_pinyin
         except ImportError:
@@ -303,14 +304,24 @@ class _SpokenNames:
             self._encode = lazy_pinyin
             self.pinyin_enabled = True
 
+        self.fuzzy_enabled = self.pinyin_enabled and fuzzy
         self._names: dict[int, set[tuple[str, ...]]] = {}
+        self._fuzzy_names: dict[int, set[tuple[str, ...]]] = {}
         for alias in aliases:
-            self._names.setdefault(len(alias), set()).add(tuple(self._encode(alias)))
+            syllables = tuple(self._encode(alias))
+            self._names.setdefault(len(alias), set()).add(syllables)
+            if self.fuzzy_enabled:
+                self._fuzzy_names.setdefault(len(alias), set()).add(self._fold_si_shi(syllables))
+
+    @staticmethod
+    def _fold_si_shi(syllables: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple("si" if syllable == "shi" else syllable for syllable in syllables)
 
     def matches(self, text: str) -> bool:
         # Keep phrase starts but tolerate ASR punctuation within a name, e.g. 艾，米 斯.
         phrases = [key for part in _VOICE_PAUSES.split(text) if (key := _voice_key(part))]
         spoken = "".join(phrases)
+        phrase_ends = set(accumulate(map(len, phrases))) if self.fuzzy_enabled else set()
         offset = 0
         for phrase in phrases:
             for greeting in ("", "你好", "喂", "嗨", "嘿"):
@@ -318,8 +329,17 @@ class _SpokenNames:
                     continue
                 start = offset + len(greeting)
                 for length, names in self._names.items():
-                    candidate = spoken[start : start + length]
-                    if len(candidate) == length and tuple(self._encode(candidate)) in names:
+                    end = start + length
+                    if end > len(spoken):
+                        continue
+                    candidate = spoken[start:end]
+                    syllables = tuple(self._encode(candidate))
+                    if syllables in names:
+                        return True
+                    # In “艾米是我的朋友”, 是 starts the predicate, not the end of a name.
+                    if not self.fuzzy_enabled or (candidate.endswith("是") and end not in phrase_ends):
+                        continue
+                    if self._fold_si_shi(syllables) in self._fuzzy_names[length]:
                         return True
             offset += len(phrase)
         return False
@@ -863,7 +883,7 @@ class QQAdapter(BasePlatformAdapter):
         self._voice_wake_enabled = extra.get("voice_wake_enabled") is True
         self._voice_aliases = _voice_aliases(extra.get("voice_wake_aliases"))
         self._spoken_names = (
-            _SpokenNames(self._voice_aliases)
+            _SpokenNames(self._voice_aliases, fuzzy=extra.get("voice_wake_fuzzy") is True)
             if self._voice_wake_enabled and self._voice_aliases and extra.get("voice_wake_pinyin") is True
             else None
         )
@@ -975,8 +995,9 @@ class QQAdapter(BasePlatformAdapter):
 
         if self._voice_wake_enabled:
             logger.info(
-                "[qq] 群语音唤醒已启用，拼音匹配=%s，外部转写=%s，已配置白名单=%s",
+                "[qq] 群语音唤醒已启用，拼音匹配=%s，模糊音匹配=%s，外部转写=%s，已配置白名单=%s",
                 self._spoken_names is not None and self._spoken_names.pinyin_enabled,
+                self._spoken_names is not None and self._spoken_names.fuzzy_enabled,
                 self._external_stt is not None,
                 bool(self._allow_from),
             )

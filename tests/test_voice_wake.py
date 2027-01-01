@@ -76,6 +76,7 @@ class VoiceWake(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot._voice_matches("爱弥斯"))
         self.assertTrue(bot._voice_matches("艾，米 斯"))
         self.assertTrue(bot._voice_matches("艾莉丝"))
+        self.assertFalse(bot._voice_matches("艾丽诗"))
         self.assertFalse(bot._text_matches_keywords("艾米斯"))
         client = bot._ws_client
         client.call = AsyncMock(return_value=response("艾蜜斯，听得到吗？"))
@@ -121,6 +122,51 @@ class VoiceWake(unittest.IsolatedAsyncioTestCase):
             with self.subTest(sentence=sentence):
                 self.assertFalse(bot._voice_matches(sentence))
 
+    def test_fuzzy_wake_requires_both_boolean_switches(self):
+        for pinyin, fuzzy in ((True, False), (True, "true"), (True, 1), (False, True), ("true", True)):
+            with self.subTest(pinyin=pinyin, fuzzy=fuzzy):
+                bot, _, _ = voice_bot(
+                    voice_wake_pinyin=pinyin, voice_wake_fuzzy=fuzzy, voice_wake_aliases="爱丽丝"
+                )
+                self.assertFalse(bot._voice_matches("爱丽诗"))
+
+    def test_fuzzy_wake_only_swaps_whole_si_shi_at_spoken_names(self):
+        bot, _, _ = voice_bot(
+            voice_wake_pinyin=True,
+            voice_wake_fuzzy=True,
+            voice_wake_aliases=["爱丽丝", "爱弥斯", "小诗", "小山"],
+            mention_patterns=["问天气$"],
+        )
+        for text in (
+            "爱丽诗在吗",
+            "听得到吗？你好艾米师，帮个忙",
+            "嘿，艾，米 是！听得到吗",
+            "艾米是，帮我看看",
+            "艾米是",
+            "小思，早安",
+            "艾莉丝",
+            "我想问天气",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(bot._voice_matches(text))
+        for text in (
+            "艾米是我的朋友",
+            "艾，米 是 我的朋友",
+            "喂，艾米是我的朋友。",
+            "你认识爱丽诗吗",
+            "小三",
+            "爱丽色",
+            "/approve，爱丽诗",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(bot._voice_matches(text))
+        self.assertFalse(bot._text_matches_keywords("爱丽诗"))
+        self.assertTrue(bot._text_matches_keywords("我想问天气"))
+
+    def test_fuzzy_guard_preserves_exact_aliases_ending_in_shi(self):
+        bot, _, _ = voice_bot(voice_wake_pinyin=True, voice_wake_fuzzy=True, voice_wake_aliases="艾米诗")
+        self.assertTrue(bot._voice_matches("艾米是我的朋友"))
+
     def test_pinyin_requires_explicit_aliases_and_keeps_literal_mode(self):
         bot, _, _ = voice_bot(
             voice_wake_pinyin=True, voice_wake_aliases="爱弥斯", mention_patterns=["问天气$"]
@@ -136,9 +182,10 @@ class VoiceWake(unittest.IsolatedAsyncioTestCase):
 
     def test_missing_pinyin_dependency_keeps_exact_spoken_names(self):
         with patch.dict(sys.modules, {"pypinyin": None}), self.assertLogs(qq.logger, level="WARNING"):
-            bot, _, _ = voice_bot(voice_wake_pinyin=True, voice_wake_aliases="爱丽丝")
+            bot, _, _ = voice_bot(voice_wake_pinyin=True, voice_wake_fuzzy=True, voice_wake_aliases="爱丽丝")
         self.assertTrue(bot._voice_matches("爱丽丝，听得到吗"))
         self.assertFalse(bot._voice_matches("艾莉丝"))
+        self.assertFalse(bot._voice_matches("爱丽诗"))
 
     async def test_alice_is_a_voice_alias_only_and_preserves_native_transcript(self):
         bot, client, _ = voice_bot(voice_wake_pinyin=True, voice_wake_aliases="爱弥斯、爱丽丝")
@@ -301,6 +348,18 @@ class ParallelVoiceWake(unittest.IsolatedAsyncioTestCase):
         await bot._handle_message_event(group_event(RECORD), client)
         bot.handle_message.assert_awaited_once()
         self.assertEqual(bot.handle_message.await_args.args[0].text, "你好艾丽斯，今天星期几？")
+
+    async def test_fuzzy_wake_dispatches_original_text_once_from_either_recognizer(self):
+        for source, text in (("native", "艾米师，早安！"), ("external", "你好，爱丽诗！")):
+            with self.subTest(source=source):
+                bot, client, _ = self.make_bot(
+                    voice_wake_pinyin=True, voice_wake_fuzzy=True, voice_wake_aliases="爱弥斯、爱丽丝"
+                )
+                self.native = response(text if source == "native" else "艾米是我的朋友")
+                self.result = httpx.Response(200, json={"text": text if source == "external" else "普通对话"})
+                await bot._handle_message_event(group_event(RECORD), client)
+                bot.handle_message.assert_awaited_once()
+                self.assertEqual(bot.handle_message.await_args.args[0].text, text)
 
     async def test_two_simultaneous_hits_and_duplicate_event_send_one_reply(self):
         bot, first, other = self.make_bot(voice_wake_pinyin=True, voice_wake_aliases="爱弥斯、爱丽丝")
