@@ -39,10 +39,18 @@ def group_event(message, *, sender=2, bot=1, mid=5):
 
 
 class Registration(unittest.IsolatedAsyncioTestCase):
+    def test_manifests_declare_external_stt_dependency(self):
+        root = Path(__file__).resolve().parents[1]
+        for manifest in (root / "plugin.yaml", root / "plugins" / "qqonebot" / "plugin.yaml"):
+            with self.subTest(manifest=manifest):
+                self.assertIn('  - "httpx>=0.27,<1"', manifest.read_text(encoding="utf-8"))
+
     def test_installer_adds_only_missing_pinyin_to_the_active_interpreter(self):
         with (
             patch.object(
-                install, "find_spec", side_effect=lambda name: object() if name == "websockets" else None
+                install,
+                "find_spec",
+                side_effect=lambda name: object() if name == "websockets" else None,
             ),
             patch.object(install.subprocess, "run") as run,
             patch.object(install, "info"),
@@ -50,7 +58,16 @@ class Registration(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(install.install_deps())
             run.assert_called_once_with(
-                ["uv", "pip", "install", "--python", install.sys.executable, "pypinyin==0.55.0"], check=True
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    install.sys.executable,
+                    "pypinyin==0.55.0",
+                    "httpx>=0.27,<1",
+                ],
+                check=True,
             )
 
     def test_installer_places_adapter_beside_plugin_entry_point(self):

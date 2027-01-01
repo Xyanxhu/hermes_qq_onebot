@@ -171,9 +171,8 @@ source ~/.hermes/hermes-agent/venv/bin/activate
 mkdir -p ~/.hermes/plugins/qqonebot
 cp qqonebot.py plugin.yaml __init__.py adapter.py ~/.hermes/plugins/qqonebot/
 
-# 3. 安装依赖。仅开启外部语音识别时需要 httpx
-uv pip install --python "$(command -v python)" websockets pypinyin==0.55.0
-# uv pip install --python "$(command -v python)" 'httpx>=0.27,<1'
+# 3. 安装依赖。外部语音识别也使用同一环境中的 httpx
+uv pip install --python "$(command -v python)" websockets pypinyin==0.55.0 'httpx>=0.27,<1'
 
 # 4. 启用插件
 hermes plugins enable qqonebot

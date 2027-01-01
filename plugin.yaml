@@ -8,5 +8,6 @@ description: >
 author: iqach
 python_dependencies:
   - "pypinyin==0.55.0"
+  - "httpx>=0.27,<1"
 requires_env:
   - QQ_ONEBOT_WS_URL

@@ -103,7 +103,11 @@ def enable_plugin():
 
 def install_deps():
     """Install Python dependencies."""
-    requirements = {"websockets": "websockets", "pypinyin": "pypinyin==0.55.0"}
+    requirements = {
+        "websockets": "websockets",
+        "pypinyin": "pypinyin==0.55.0",
+        "httpx": "httpx>=0.27,<1",
+    }
     missing = [spec for name, spec in requirements.items() if find_spec(name) is None]
     if not missing:
         ok("Python dependencies already installed")
